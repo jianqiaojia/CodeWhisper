@@ -144,7 +144,7 @@ This guide outlines the streamlined process for creating pull requests (PRs) in 
 - **Read template file**: Dynamically read the current template to ensure you're using the latest format
   ```javascript
   read_file({
-    "path": "pull_request_template/branches/master.md"
+    "path": "master.md"
   })
   ```
 - This ensures that even if the template changes, you'll always use the most recent version
@@ -372,7 +372,7 @@ Component Path: Web.config, src/js/utils/domPurify.js, src/js/components/XandrTo
 
 ```javascript
 read_file({
-  "path": "pull_request_template/branches/master.md"
+  "path": "master.md"
 })
 ```
 
