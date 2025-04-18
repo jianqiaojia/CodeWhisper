@@ -43,6 +43,12 @@ def initialize_tts():
 def transcribe_voice() -> str:
     """Record audio and transcribe to text using Whisper."""
     initialize_model()
+    initialize_tts()
+    
+    # Use TTS to notify user that recording is about to start
+    engine.say("Start recording")
+    engine.runAndWait()
+    
     samplerate = 16000
     duration = 5
     logging.info("Listening...")
@@ -50,6 +56,10 @@ def transcribe_voice() -> str:
     sd.wait()
     audio = np.squeeze(audio)
     result = model.transcribe(audio, fp16=False)
+    
+    engine.say("End recording")
+    engine.runAndWait()
+    
     return result["text"]
     
 @mcp.tool()
