@@ -7,3 +7,13 @@
 [2025-04-21 14:17:38] server: {"jsonrpc":"2.0","id":2,"result":{"resources":[]}}
 [2025-04-21 14:17:38] client: {"method":"resources/templates/list","jsonrpc":"2.0","id":3}
 [2025-04-21 14:17:38] server: {"jsonrpc":"2.0","id":3,"result":{"resourceTemplates":[{"uriTemplate":"voice://greeting/{keyword}","name":"voice_greeting","description":"Return a greeting message based on the provided keyword."}]}}
+
+
+
+[2025-04-21 14:57:40] client: {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":{"progressToken":2},"name":"transcribe_voice","arguments":{}}}
+[2025-04-21 14:57:50] client: {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"McpError: MCP error -32001: Request timed out"}}
+[2025-04-21 14:57:52] server: {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"8... 3... 4"}],"isError":false}}
+[2025-04-21 15:00:15] client: {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":{"progressToken":3},"name":"transcribe_voice","arguments":{}}}
+[2025-04-21 15:00:23] server: {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"2 3 4"}],"isError":false}}
+[2025-04-21 15:03:50] client: {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":{"progressToken":4},"name":"speak_text","arguments":{"text":"123"}}}
+[2025-04-21 15:03:52] server: {"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"Spoken: 123"}],"isError":false}}
