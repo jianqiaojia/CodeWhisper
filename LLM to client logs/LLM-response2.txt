@@ -1,40 +1,20 @@
-D0B
-data: {"choices":[{"index":0,"delta":{"content":"\u003cthinking\u003e","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":"\u003cthinking\u003e","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":"\nNow that I've","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":"\nThe voice-tools MCP","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":" sent the welcome","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":" server successfully spoke \"Hello world\". Now","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":" message, I should start","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":" I can complete the task.\n\u003c/thinking\u003e","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":" listening for voice input","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":"\n\n\u003cattempt_completion\u003e\n\u003cresult","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":" using the transcribe_","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":"\u003e\nUsed the voice-tools MCP","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":"voice tool.","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":" server to speak \"Hello world\"\n\u003c/result\u003e","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":"\n\u003c/thinking\u003e\n\n\u003cuse_m","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
+data: {"choices":[{"index":0,"delta":{"content":"\n\u003c/attempt_completion\u003e","role":"assistant"}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","model":"claude-3.5-sonnet"}
 
-data: {"choices":[{"index":0,"delta":{"content":"cp_tool\u003e\n\u003cserver_","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"index":0,"delta":{"content":"name\u003evoice-tools\u003c/server_","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"index":0,"delta":{"content":"name\u003e\n\u003ctool_name\u003e","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"index":0,"delta":{"content":"transcribe_voice\u003c/tool_name","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"index":0,"delta":{"content":"\u003e\n\u003carguments\u003e\n{","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"index":0,"delta":{"content":"\n}\n\u003c/arguments\u003e","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"index":0,"delta":{"content":"\n\u003c/use_","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"index":0,"delta":{"content":"mcp_tool\u003e","role":"assistant"}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","model":"claude-3.5-sonnet"}
-
-data: {"choices":[{"finish_reason":"stop","index":0,"delta":{"content":null}}],"created":1745226758,"id":"5b17c40a-0c3a-431e-98ac-804d9f26a444","usage":{"completion_tokens":77,"prompt_tokens":17509,"total_tokens":17586},"model":"claude-3.5-sonnet"}
+data: {"choices":[{"finish_reason":"stop","index":0,"delta":{"content":null}}],"created":1745288279,"id":"444919ce-2291-4d5c-a869-eb734cdb4921","usage":{"completion_tokens":53,"prompt_tokens":18398,"total_tokens":18451},"model":"claude-3.5-sonnet"}
 
 data: [DONE]
-
-
-0
 
