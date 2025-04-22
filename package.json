@@ -1,0 +1,26 @@
+{
+  "name": "mcp-test",
+  "version": "1.0.0",
+  "description": "PR automation tools",
+  "main": "dist/pr-automation.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/pr-automation.js",
+    "create-pr": "npm run build && npm start"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jianqiaojia/mcp-test.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/jianqiaojia/mcp-test/issues"
+  },
+  "homepage": "https://github.com/jianqiaojia/mcp-test#readme",
+  "devDependencies": {
+    "@types/node": "^20.11.5",
+    "typescript": "^5.3.3"
+  }
+}

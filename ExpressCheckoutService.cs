@@ -25,12 +25,12 @@
 
     public class ExpressCheckoutService : IExpressCheckoutService
     {
-        private readonly ILogger _logger1;
+        private readonly ILogger _logger;
 
         public ExpressCheckoutService(ILoggerFactory loggerFactory)
         {
             loggerFactory = loggerFactory.ThrowIfNull(nameof(loggerFactory));
-            _logger1 = loggerFactory.CreateLogger<ExpressCheckoutService>();
+            _logger = loggerFactory.CreateLogger<ExpressCheckoutService>();
           
         }
 

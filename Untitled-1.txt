@@ -1,0 +1,9 @@
+@/create_pr.md start-pr-creation
+/// This command will create many files to init env
+
+
+npm run create-pr
+
+start voice conmunication and keep
+
+Speak "Hello world"
