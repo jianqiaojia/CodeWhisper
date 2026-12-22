@@ -1,0 +1,77 @@
+{
+  "hub": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "follow_focus": true,
+    "focus_poll_ms": 120,
+    "speak_on_stop_all_sessions": false,
+    "speak_on_notification": true,
+    "default_park_lease_sec": 45.0,
+    "stop_dedup_window_sec": 15.0,
+    "enable_overlay": true,
+    "voice_pool": [
+      "en-US-AndrewMultilingualNeural",
+      "en-US-AvaMultilingualNeural",
+      "en-US-BrianMultilingualNeural",
+      "en-US-EmmaMultilingualNeural",
+      "zh-CN-XiaoxiaoNeural",
+      "zh-CN-YunxiNeural"
+    ]
+  },
+  "azure": {
+    "region": "eastus2",
+    "resource_group": "<YOUR_AZURE_RESOURCE_GROUP>",
+    "account_name": "<YOUR_SPEECH_RESOURCE_NAME>",
+    "subscription_id": "<YOUR_AZURE_SUBSCRIPTION_ID>",
+    "azure_config_dir": "<PATH_TO_ISOLATED_PERSONAL_AZURE_CLI_DIR>",
+    "sku": "F0",
+    "default_voice": "en-US-AndrewMultilingualNeural",
+    "coach_voice": "en-US-AvaMultilingualNeural",
+    "bilingual_languages": [
+      "zh-CN",
+      "en-US"
+    ],
+    "sts_refresh_sec": 480
+  },
+  "audio": {
+    "sample_rate": 16000,
+    "channels": 1,
+    "chunk_ms": 30,
+    "vad_energy_threshold": 0.012,
+    "silence_timeout_sec": 1.35,
+    "no_speech_timeout_sec": 12.0,
+    "max_utterance_sec": 30.0,
+    "pre_roll_ms": 300,
+    "play_chimes": true
+  },
+  "summarizer": {
+    "base_url": "http://127.0.0.1:23333/api/anthropic",
+    "model": "gpt-5.6-sol-fast",
+    "timeout_sec": 3.0,
+    "max_spoken_chars": 420,
+    "enabled": true
+  },
+  "compliance": {
+    "personal_azure_allowed_paths": [
+      "C:\\personal\\CodeWhisper"
+    ],
+    "corp_blocked_paths": [
+      "C:\\work\\corp-repo"
+    ],
+    "block_corporate_git_remotes": true,
+    "corp_remote_markers": [
+      "dev.azure.com/microsoft",
+      "dev.azure.com/msazure",
+      "dev.azure.com/mseng",
+      "ssh.dev.azure.com:v3/microsoft",
+      "ssh.dev.azure.com:v3/msazure",
+      "ssh.dev.azure.com:v3/mseng",
+      "ssh.dev.azure.com/v3/microsoft",
+      "ssh.dev.azure.com/v3/msazure",
+      "ssh.dev.azure.com/v3/mseng",
+      ".visualstudio.com",
+      "msazure.visualstudio.com",
+      "microsoft.visualstudio.com"
+    ]
+  }
+}

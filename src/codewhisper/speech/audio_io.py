@@ -1,0 +1,409 @@
+"""PCM-owned interruptible audio I/O, WAV helpers, chimes, and RDP-resilient device manager."""
+
+from __future__ import annotations
+
+import collections
+import io
+import logging
+import math
+import struct
+import threading
+import time
+import wave
+from typing import Any
+
+import numpy as np
+import sounddevice as sd
+
+from codewhisper.config import AudioSettings
+
+logger = logging.getLogger(__name__)
+
+
+def pcm_to_wav(pcm_int16: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
+    """Wrap raw 16-bit signed little-endian PCM bytes in a RIFF/WAV container."""
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    if channels <= 0:
+        raise ValueError(f"channels must be positive, got {channels}")
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)  # 16-bit signed PCM
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_int16)
+    return buf.getvalue()
+
+
+def wav_to_pcm(wav_bytes: bytes) -> tuple[bytes, int, int]:
+    """Extract raw 16-bit PCM bytes, sample rate, and channel count from WAV bytes.
+
+    If the WAV uses 8-bit unsigned or 32-bit signed PCM, converts it to 16-bit signed PCM.
+    """
+    buf = io.BytesIO(wav_bytes)
+    with wave.open(buf, "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        raw_frames = wf.readframes(wf.getnframes())
+
+    if sampwidth == 2:
+        return raw_frames, sample_rate, channels
+
+    if sampwidth == 1:
+        # 8-bit WAV is unsigned [0, 255]; center around 0 and scale to int16.
+        arr_u8 = np.frombuffer(raw_frames, dtype=np.uint8).astype(np.int16)
+        arr_i16 = (arr_u8 - 128) * 256
+        return arr_i16.astype("<i2").tobytes(), sample_rate, channels
+
+    if sampwidth == 4:
+        arr_i32 = np.frombuffer(raw_frames, dtype="<i4")
+        arr_i16 = (arr_i32 >> 16).astype("<i2")
+        return arr_i16.tobytes(), sample_rate, channels
+
+    raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+
+def resample_pcm_16k_mono(pcm_int16: bytes, sample_rate: int, channels: int) -> bytes:
+    """Convert arbitrary sample-rate / multi-channel int16 PCM to 16 kHz mono int16 PCM."""
+    if not pcm_int16:
+        return b""
+    samples = np.frombuffer(pcm_int16, dtype="<i2")
+    if channels > 1:
+        usable = (len(samples) // channels) * channels
+        samples = samples[:usable].reshape(-1, channels).mean(axis=1)
+    else:
+        samples = samples.astype(np.float64)
+
+    if sample_rate == 16000:
+        return np.clip(np.round(samples), -32768, 32767).astype("<i2").tobytes()
+
+    if len(samples) == 0:
+        return b""
+
+    target_len = max(1, int(round(len(samples) * (16000.0 / float(sample_rate)))))
+    src_idx = np.linspace(0.0, len(samples) - 1, num=target_len, dtype=np.float64)
+    resampled = np.interp(src_idx, np.arange(len(samples), dtype=np.float64), samples)
+    return np.clip(np.round(resampled), -32768, 32767).astype("<i2").tobytes()
+
+
+def generate_chime_wav(
+    freq_hz: float = 880.0,
+    duration_ms: int = 85,
+    sample_rate: int = 16000,
+    volume: float = 0.18,
+) -> bytes:
+    """Generate a short, pleasant sine-wave chime WAV with smooth fade-in/fade-out envelope."""
+    num_frames = max(1, int(round(sample_rate * (duration_ms / 1000.0))))
+    amp = max(0.0, min(1.0, volume)) * 32767.0
+    fade_frames = max(1, min(num_frames // 4, int(round(sample_rate * 0.012))))
+
+    samples = bytearray(num_frames * 2)
+    two_pi_f = 2.0 * math.pi * freq_hz
+    for i in range(num_frames):
+        env = 1.0
+        if i < fade_frames:
+            env = 0.5 * (1.0 - math.cos(math.pi * i / fade_frames))
+        elif i >= num_frames - fade_frames:
+            rem = num_frames - 1 - i
+            env = 0.5 * (1.0 - math.cos(math.pi * rem / fade_frames))
+        val = int(round(amp * env * math.sin(two_pi_f * (i / sample_rate))))
+        val = max(-32768, min(32767, val))
+        struct.pack_into("<h", samples, i * 2, val)
+
+    return pcm_to_wav(bytes(samples), sample_rate=sample_rate, channels=1)
+
+
+def _rms_int16(frame: np.ndarray) -> float:
+    """Compute normalized RMS energy in [0.0, 1.0] for an int16 PCM array."""
+    if frame.size == 0:
+        return 0.0
+    floats = frame.astype(np.float32) / 32768.0
+    return float(np.sqrt(np.mean(floats * floats)))
+
+
+class AudioDeviceManager:
+    """Manages local/RDP audio devices with PortAudio recovery and <50ms interruption."""
+
+    def __init__(self) -> None:
+        # Single re-entrant I/O lock ensures PortAudio re-init (`_terminate`/`_initialize`)
+        # can never execute concurrently with an active InputStream, OutputStream, or device query.
+        self._io_lock = threading.RLock()
+
+    def _reinitialize_portaudio(self) -> None:
+        """Re-initialize PortAudio so newly reattached RDP Remote Audio devices are discovered."""
+        with self._io_lock:
+            logger.warning("Re-initializing PortAudio after audio device error")
+            try:
+                sd._terminate()
+            except Exception as exc:  # pragma: no cover - defensive cleanup
+                logger.debug("PortAudio terminate ignored error: %s", exc)
+            try:
+                sd._initialize()
+            except Exception as exc:
+                logger.error("PortAudio re-initialize failed: %s", exc)
+                raise
+
+    def list_devices(self) -> dict[str, Any]:
+        """List available input and output devices cleanly without crashing when headless."""
+        with self._io_lock:
+            for attempt in range(2):
+                try:
+                    devices = sd.query_devices()
+                    default_in, default_out = sd.default.device
+                    inputs: list[dict[str, Any]] = []
+                    outputs: list[dict[str, Any]] = []
+                    for idx, dev in enumerate(devices):
+                        info = {
+                            "index": idx,
+                            "name": str(dev.get("name", "")),
+                            "hostapi": int(dev.get("hostapi", -1)),
+                            "default_samplerate": float(dev.get("default_samplerate", 0.0)),
+                            "max_input_channels": int(dev.get("max_input_channels", 0)),
+                            "max_output_channels": int(dev.get("max_output_channels", 0)),
+                        }
+                        if info["max_input_channels"] > 0:
+                            inputs.append(info)
+                        if info["max_output_channels"] > 0:
+                            outputs.append(info)
+                    return {
+                        "ok": True,
+                        "default_input": default_in,
+                        "default_output": default_out,
+                        "inputs": inputs,
+                        "outputs": outputs,
+                    }
+                except sd.PortAudioError as exc:
+                    if attempt == 0:
+                        try:
+                            self._reinitialize_portaudio()
+                            continue
+                        except Exception:
+                            pass
+                    logger.warning("Audio device query failed: %s", exc)
+                    return {"ok": False, "error": str(exc), "inputs": [], "outputs": []}
+                except Exception as exc:
+                    logger.warning("Unexpected error listing audio devices: %s", exc)
+                    return {"ok": False, "error": str(exc), "inputs": [], "outputs": []}
+
+            return {"ok": False, "error": "PortAudio unavailable", "inputs": [], "outputs": []}
+
+    def _resolve_output_channels(self, wav_channels: int) -> int:
+        """Pick an output channel count compatible with the default playback device."""
+        try:
+            dev_info = sd.query_devices(kind="output")
+            max_ch = int(dev_info.get("max_output_channels", wav_channels))
+            if max_ch >= wav_channels:
+                return wav_channels
+            if max_ch >= 1:
+                return max_ch
+        except Exception:
+            pass
+        return max(1, wav_channels)
+
+    def _prepare_playback_array(
+        self,
+        pcm_bytes: bytes,
+        wav_channels: int,
+        target_channels: int,
+    ) -> np.ndarray:
+        """Convert int16 PCM bytes to a 2D (frames, target_channels) int16 numpy array."""
+        raw = np.frombuffer(pcm_bytes, dtype="<i2")
+        usable = (len(raw) // wav_channels) * wav_channels
+        if usable == 0:
+            return np.zeros((0, target_channels), dtype="<i2")
+        frames = raw[:usable].reshape(-1, wav_channels)
+
+        if wav_channels == target_channels:
+            return np.ascontiguousarray(frames, dtype="<i2")
+        if wav_channels == 1 and target_channels == 2:
+            return np.ascontiguousarray(np.repeat(frames, 2, axis=1), dtype="<i2")
+        if wav_channels > 1 and target_channels == 1:
+            mono = np.round(frames.mean(axis=1)).clip(-32768, 32767).astype("<i2")
+            return np.ascontiguousarray(mono.reshape(-1, 1), dtype="<i2")
+        if wav_channels < target_channels:
+            pad = np.zeros((frames.shape[0], target_channels - wav_channels), dtype="<i2")
+            return np.ascontiguousarray(np.hstack([frames, pad]), dtype="<i2")
+        return np.ascontiguousarray(frames[:, :target_channels], dtype="<i2")
+
+    def play_wav_interruptible(
+        self,
+        wav_bytes: bytes,
+        stop_event: threading.Event,
+        chunk_ms: int = 30,
+    ) -> bool:
+        """Play WAV audio in small frames, checking `stop_event` between every frame.
+
+        Returns True if playback finished completely, False if interrupted by `stop_event`.
+        """
+        if stop_event.is_set():
+            return False
+
+        pcm_bytes, sample_rate, wav_channels = wav_to_pcm(wav_bytes)
+        if not pcm_bytes:
+            return True
+
+        chunk_ms = max(10, min(100, int(chunk_ms)))
+        chunk_frames = max(1, int(round(sample_rate * (chunk_ms / 1000.0))))
+
+        with self._io_lock:
+            for attempt in range(2):
+                if stop_event.is_set():
+                    return False
+
+                target_channels = self._resolve_output_channels(wav_channels)
+                audio_arr = self._prepare_playback_array(pcm_bytes, wav_channels, target_channels)
+                total_frames = audio_arr.shape[0]
+                if total_frames == 0:
+                    return True
+
+                try:
+                    stream = sd.OutputStream(
+                        samplerate=sample_rate,
+                        channels=target_channels,
+                        dtype="int16",
+                        blocksize=chunk_frames,
+                        latency="low",
+                    )
+                    with stream:
+                        offset = 0
+                        while offset < total_frames:
+                            if stop_event.is_set():
+                                try:
+                                    stream.abort()
+                                except Exception:
+                                    pass
+                                return False
+                            end = min(offset + chunk_frames, total_frames)
+                            stream.write(audio_arr[offset:end])
+                            offset = end
+                        if stop_event.is_set():
+                            try:
+                                stream.abort()
+                            except Exception:
+                                pass
+                            return False
+                    return True
+                except sd.PortAudioError as exc:
+                    if attempt == 0:
+                        logger.warning("Playback PortAudioError (%s); re-initializing and retrying once", exc)
+                        self._reinitialize_portaudio()
+                        continue
+                    logger.error("Playback failed after PortAudio re-init: %s", exc)
+                    raise
+
+        return False
+
+    def record_utterance(
+        self,
+        stop_event: threading.Event,
+        cfg: AudioSettings,
+    ) -> tuple[bytes | None, str]:
+        """Record one spoken utterance as 16 kHz / 16-bit / mono WAV using RMS energy VAD.
+
+        Checks `stop_event` on every frame; if interrupted mid-capture, discards partial audio
+        immediately and returns `(None, "interrupted")`.
+
+        Returns:
+            `(wav_bytes, "ok")` when speech is captured,
+            `(None, "silence")` on no-speech timeout,
+            `(None, "interrupted")` when canceled via `stop_event`,
+            `(None, "error:<msg>")` on audio device failure.
+        """
+        if stop_event.is_set():
+            return None, "interrupted"
+
+        sample_rate = cfg.sample_rate
+        channels = cfg.channels
+        chunk_ms = max(10, min(100, int(cfg.chunk_ms)))
+        chunk_frames = max(1, int(round(sample_rate * (chunk_ms / 1000.0))))
+        pre_roll_chunks = max(1, int(math.ceil(cfg.pre_roll_ms / float(chunk_ms))))
+
+        with self._io_lock:
+            for attempt in range(2):
+                if stop_event.is_set():
+                    return None, "interrupted"
+
+                pre_roll: collections.deque[bytes] = collections.deque(maxlen=pre_roll_chunks)
+                captured_chunks: list[bytes] = []
+                speech_started = False
+                start_ts = time.monotonic()
+                speech_start_ts = 0.0
+                last_speech_ts = 0.0
+
+                try:
+                    stream = sd.InputStream(
+                        samplerate=sample_rate,
+                        channels=channels,
+                        dtype="int16",
+                        blocksize=chunk_frames,
+                        latency="low",
+                    )
+                    with stream:
+                        while True:
+                            if stop_event.is_set():
+                                captured_chunks.clear()
+                                pre_roll.clear()
+                                return None, "interrupted"
+
+                            data, _overflowed = stream.read(chunk_frames)
+
+                            if stop_event.is_set():
+                                captured_chunks.clear()
+                                pre_roll.clear()
+                                return None, "interrupted"
+
+                            now = time.monotonic()
+                            frame_bytes = np.ascontiguousarray(data, dtype="<i2").tobytes()
+                            rms = _rms_int16(data)
+
+                            if not speech_started:
+                                pre_roll.append(frame_bytes)
+                                if rms >= cfg.vad_energy_threshold:
+                                    speech_started = True
+                                    speech_start_ts = now
+                                    last_speech_ts = now
+                                    captured_chunks.extend(pre_roll)
+                                    pre_roll.clear()
+                                elif (now - start_ts) >= cfg.no_speech_timeout_sec:
+                                    return None, "silence"
+                            else:
+                                captured_chunks.append(frame_bytes)
+                                if rms >= cfg.vad_energy_threshold:
+                                    last_speech_ts = now
+
+                                if (now - last_speech_ts) >= cfg.silence_timeout_sec:
+                                    break
+                                if (now - speech_start_ts) >= cfg.max_utterance_sec:
+                                    break
+
+                    if stop_event.is_set():
+                        return None, "interrupted"
+
+                    if not captured_chunks:
+                        return None, "silence"
+
+                    pcm = b"".join(captured_chunks)
+                    if sample_rate != 16000 or channels != 1:
+                        pcm = resample_pcm_16k_mono(pcm, sample_rate=sample_rate, channels=channels)
+                        wav = pcm_to_wav(pcm, sample_rate=16000, channels=1)
+                    else:
+                        wav = pcm_to_wav(pcm, sample_rate=sample_rate, channels=channels)
+                    return wav, "ok"
+
+                except sd.PortAudioError as exc:
+                    if attempt == 0:
+                        logger.warning("Recording PortAudioError (%s); re-initializing and retrying once", exc)
+                        try:
+                            self._reinitialize_portaudio()
+                            continue
+                        except Exception as reinit_exc:
+                            return None, f"error:{reinit_exc}"
+                    logger.error("Recording failed after PortAudio re-init: %s", exc)
+                    return None, f"error:{exc}"
+                except Exception as exc:
+                    logger.error("Unexpected recording error: %s", exc)
+                    return None, f"error:{exc}"
+
+        return None, "error:PortAudio unavailable"

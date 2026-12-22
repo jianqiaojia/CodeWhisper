@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codewhisper-voice"
+version = "2.0.0"
+description = "Single-Hub multi-window voice companion & MCP bridge for VS Code Claude Code with Azure AI Speech, Follow-Focus switching, spoken summaries, and English grammar coaching."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "MIT" }
+dependencies = [
+    "azure-cognitiveservices-speech>=1.41.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "mcp>=1.6.0,<2.0.0",
+    "numpy>=1.26.0",
+    "pydantic>=2.10.0",
+    "pyttsx3>=2.98",
+    "sounddevice>=0.5.1",
+    "uvicorn>=0.34.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[project.scripts]
+codewhisper = "codewhisper.cli:main"
+codewhisper-hub = "codewhisper.hub.server:main"
+codewhisper-mcp = "codewhisper.mcp_bridge.server:main"
+codewhisper-hook = "codewhisper.hooks.runner:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codewhisper"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
