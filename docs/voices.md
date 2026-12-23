@@ -4,9 +4,9 @@
 
 ---
 
-## 1. 默认 `Alt+W` 三预设轮换（开箱即用）
+## 1. 默认三预设与活跃态状态栏音色选择器（开箱即用）
 
-在 VS Code 任意窗口内按 **`Alt+W`**，即可在以下 3 个默认 24kHz HD V3 预设之间一键热切换（实时生效并自动持久化到 `~/.codewhisper/config.json`，无需重启 Voice Hub，也不在标题栏增加任何多余按钮）：
+开启语音模式后，VS Code 右下角状态栏会自动显示当前音色按钮（例如 `$(account) Ava`；空闲或 Hub 离线时完全隐藏，零界面常驻占用）。点击该状态栏按钮（或在命令面板运行 `CodeWhisper: Select Voice`）即可打开原生 VS Code QuickPick 列表，在以下 3 个默认 24kHz HD V3 预设之间一键热切换（实时生效并自动持久化到 `~/.codewhisper/config.json`，无需重启 Voice Hub，也不在标题栏增加任何多余按钮或额外快捷键）：
 
 | 预设 ID | 状态栏显示标签 | Azure Voice ID | 默认语速 | 适用场景 |
 | --- | --- | --- | --- | --- |
@@ -85,13 +85,13 @@
 
 ## 4. 四种切换音色与角色的方法
 
-### 方法 1（最快）：VS Code 内随时按 `Alt+W` 一键轮换
+### 方法 1（最直观）：点击活跃态状态栏音色按钮（QuickPick 下拉选择）
 
-- 按下 **`Alt+W`** 立即在 `azure.voice_presets` 列表中顺序切换下一个预设（默认顺序：`Ava` -> `晓辰` -> `Meera` -> `Ava`）。
-- 底层调用 `POST /control/voice`（`{"cycle": true, "persist": true}`）：
+- 语音模式处于活跃或暂停状态时，点击 VS Code 右下角状态栏的音色按钮（如 `$(account) Ava`、`$(account) 晓辰`、`$(account) Meera`），或打开命令面板运行 **`CodeWhisper: Select Voice`**（`codewhisper.selectVoice`），即弹出原生 VS Code QuickPick 列表并勾选当前生效音色。
+- 选中任意预设后底层调用 `POST /control/voice`（`{"cycle": false, "preset_id": "<id>", "persist": true}`）：
   - **立刻热生效**：下一句 TTS 播报马上使用新音色，无需重启 Hub 或 VS Code。
   - **自动持久化**：新选中的音色会同步写回 `~/.codewhisper/config.json`，下次重启继续沿用。
-  - **轻量反馈**：VS Code 状态栏短暂显示 `$(account) Voice: <预设标签>`（3.5 秒后自动消失）。
+  - **零多余打扰**：状态栏音色按钮随状态栏指示器一起仅在语音活跃/暂停态可见，语音空闲或 Hub 离线时完全隐藏；切换后短暂显示 `$(check) Voice: <预设标签>`（3 秒后自动消失）。
 
 ### 方法 2（最灵活）：命令行 `codewhisper set-voice` 指定任意音色、风格或角色
 
@@ -151,9 +151,9 @@ codewhisper audition --voices en-US-Ava:DragonHDV3Neural,en-IN-Meera:DragonHDV3N
 codewhisper audition --voices zh-CN-Xiaochen:DragonHDV3Neural,zh-CN-Mei:MAI-Voice-2.1-Flash,en-IN-Arjun:DragonHDV3Neural
 ```
 
-### 方法 4（自定义 `Alt+W` 轮换池）：编辑 `~/.codewhisper/config.json`
+### 方法 4（自定义状态栏 QuickPick 预设列表）：编辑 `~/.codewhisper/config.json`
 
-打开 `~/.codewhisper/config.json`，修改 `azure.voice_presets` 数组即可完全自定义按下 `Alt+W` 时循环的音色、标签、风格、角色与语速。下方是一个包含美式英语、中文、印度英语男声和角色扮演的 4 预设示例：
+打开 `~/.codewhisper/config.json`，修改 `azure.voice_presets` 数组即可完全自定义状态栏 QuickPick 音色选择器与 `POST /control/voice` 展示的音色、标签、风格、角色与语速。下方是一个包含美式英语、中文、印度英语男声和角色扮演的 4 预设示例：
 
 ```json
 {
@@ -204,7 +204,7 @@ codewhisper audition --voices zh-CN-Xiaochen:DragonHDV3Neural,zh-CN-Mei:MAI-Voic
 }
 ```
 
-保存后重启 Hub（`codewhisper stop-hub && codewhisper start-hub --background`），之后按 `Alt+W` 就会按新列表顺序轮换。
+保存后重启 Hub（`codewhisper stop-hub && codewhisper start-hub --background`），之后点击状态栏音色按钮（或运行 `CodeWhisper: Select Voice`）即可看到并一键切换新列表中的全部预设。
 
 ---
 

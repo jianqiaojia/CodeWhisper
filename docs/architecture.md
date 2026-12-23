@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TB
     subgraph VSC["VS Code (单个或多个窗口 / 多 Claude Tab)"]
-        EXT["VS Code 伴侣扩展<br/>jianqiaojia.codewhisper-voice (v0.2.3)<br/>- 右上角 1 个动态 🎙 按钮 + Alt+Q 启动/打断 + Alt+W 切音色<br/>- 活跃态右下角 Status Bar<br/>- 监听 windowFocused / tabGroups 可见性"]
+        EXT["VS Code 伴侣扩展<br/>jianqiaojia.codewhisper-voice (v0.2.4)<br/>- 右上角 1 个动态 🎙 按钮 + 唯一快捷键 Alt+Q<br/>- 活跃态右下角 Status Bar (语音状态 + QuickPick 音色选择器)<br/>- 监听 windowFocused / tabGroups 可见性"]
         TAB1["Claude Code Tab A<br/>(claude.exe)"]
         TAB2["Claude Code Tab B<br/>(claude.exe)"]
         MCP1["codewhisper-mcp.exe A<br/>(stdio MCP Bridge)<br/>启动即后台静默注册 Standby<br/>持有本地命名管道凭据"]
@@ -29,7 +29,7 @@ flowchart TB
     end
 
     subgraph SPEECH["语音引擎层"]
-        AZ["Azure AI Speech F0 (零费用层)<br/>- 持久 Keep-Alive 24kHz REST TTS (DragonHD V3: Ava / 晓辰 / Meera, Alt+W 热切换)<br/>- Fast Transcription REST STT 中英自动识别 (SDK 自动兜底)<br/>- Coach 模式英语发音评测 (SDK Pronunciation Assessment)<br/>- STS 10分钟令牌内存缓存 + 单并发信号量"]
+        AZ["Azure AI Speech F0 (零费用层)<br/>- 持久 Keep-Alive 24kHz REST TTS (DragonHD V3: Ava / 晓辰 / Meera, 状态栏 QuickPick 热切换)<br/>- Fast Transcription REST STT 中英自动识别 (SDK 自动兜底)<br/>- Coach 模式英语发音评测 (SDK Pronunciation Assessment)<br/>- STS 10分钟令牌内存缓存 + 单并发信号量"]
         FB["LocalFallbackProvider<br/>- Windows SAPI5 / pyttsx3 本地播报<br/>- 仅在 Azure 不可用或异常时自动降级"]
     end
 
@@ -72,7 +72,7 @@ sequenceDiagram
     end
 
     CLAUDE->>HUB: MCP 工具调用 voice_converse(say, expect_reply=True)
-    HUB->>AZ: REST Neural TTS (默认 en-US-Ava:DragonHDV3Neural, 支持 Alt+W 热切) 合成 24kHz PCM WAV
+    HUB->>AZ: REST Neural TTS (默认 en-US-Ava:DragonHDV3Neural, 支持状态栏 QuickPick / /control/voice 热切) 合成 24kHz PCM WAV
     AZ-->>HUB: WAV 音频
     HUB->>User: 30ms 分块播报 + 常驻热麦克风实时回声自适应检测 (auto)
 

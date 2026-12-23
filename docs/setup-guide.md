@@ -220,7 +220,7 @@ AZURE_CONFIG_DIR="$HOME/.azure-personal" az login --use-device-code
 ```
 
 ```bash
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.3.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.4.vsix --force
 ```
 
 ### macOS
@@ -230,7 +230,7 @@ code --install-extension vscode-extension/dist/codewhisper-voice-0.2.3.vsix --fo
 ```
 
 ```bash
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.3.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.4.vsix --force
 ```
 
 安装完成后，**重启（或 Reload Window）所有 VS Code 窗口**，让新的 MCP Server、Hooks 与 `codewhisper-voice` 伴侣扩展一并生效。
@@ -276,10 +276,10 @@ codewhisper start-hub --background
 codewhisper status
 ```
 
-4. **验证扩展与快捷键（VS Code 内）：**
-   - 打开任意工作区与 Claude Code 面板，确认标题栏只出现 **1 个** 动态 `🎙` 按钮（无多余按钮）。
-   - 按 **`Alt+W`**，状态栏短暂弹出 `$(account) Voice: 晓辰 (中文 HD V3)`（再按依次循环至 `Meera`、`Ava`）。
-   - 按 **`Alt+Q`**（或点击 `🎙`），当前标签页直接启动 `/voice` 并开始播报与收音；播报中途再按 `Alt+Q` 应立即切停播报并转入 `Listening`。
+4. **验证扩展、快捷键与状态栏音色选择器（VS Code 内）：**
+   - 打开任意工作区与 Claude Code 面板，确认标题栏只出现 **1 个** 动态 `🎙` 按钮（无多余按钮），且空闲态右下角状态栏不显示语音或音色图标。
+   - 按 **`Alt+Q`**（或点击 `🎙`），当前标签页直接启动 `/voice` 并开始播报与收音；此时右下角状态栏同步显示语音状态与当前音色（如 `$(account) Ava`），播报中途再按 `Alt+Q` 应立即切停播报并转入 `Listening`。
+   - 语音活跃态下点击右下角状态栏的音色按钮（如 `$(account) Ava`），在弹出的原生 QuickPick 中选择 `晓辰 (中文 HD V3)` 或 `Meera (印度英语 HD V3)`，状态栏立即更新且下一句播报实时切换音色。
 
 5. **查看并试听音色（可选）：**
 
@@ -302,17 +302,17 @@ codewhisper audition --voices en-US-Ava:DragonHDV3Neural,zh-CN-Xiaochen:DragonHD
   - 远程音频录制：**从此计算机录制**
 - 若 RDP 中途重连导致音频设备句柄失效，CodeWhisper 会在下次 `PortAudioError` 时自动重建 PortAudio；也可运行 `codewhisper doctor` 检查是否已识别 `Remote Audio`。
 
-### 8.2 按 `Alt+W` 提示 `CodeWhisper Hub offline`
+### 8.2 执行 `CodeWhisper: Select Voice` 提示 `CodeWhisper Hub offline`
 
-- Voice Hub 会在首次调用语音 MCP 工具时自动拉起；如果在尚未启动过语音的全新会话里想先切换音色，先按一次 `Alt+Q` 启动语音，或在终端运行：
+- 状态栏音色选择器仅在语音模式活跃/暂停时自动出现；如果在尚未启动过语音的全新会话里通过命令面板运行 `CodeWhisper: Select Voice`，先按一次 `Alt+Q` 启动语音，或在终端运行：
 
 ```bash
 codewhisper start-hub --background
 ```
 
-### 8.3 `Alt+Q` 或 `Alt+W` 与其他 VS Code 插件快捷键冲突
+### 8.3 `Alt+Q` 与其他 VS Code 插件快捷键冲突
 
-- 在 VS Code 打开 **Keyboard Shortcuts**（`Ctrl+K Ctrl+S`），搜索 `codewhisper.toggleVoice` 或 `codewhisper.cycleVoice`，即可自由改键。
+- 在 VS Code 打开 **Keyboard Shortcuts**（`Ctrl+K Ctrl+S`），搜索 `codewhisper.toggleVoice`（如需也可为 `codewhisper.selectVoice` 自行绑定快捷键），即可自由改键。
 
 ### 8.4 `codewhisper doctor` 显示 Azure 不可用并降级为 `local_fallback`
 

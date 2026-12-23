@@ -32,7 +32,7 @@ DEFAULT_VOICE_POOL: list[str] = [
     "en-IN-Arjun:DragonHDV3Neural",
 ]
 
-# Default quick-cycle voice presets (used by Alt+W / POST /control/voice / codewhisper set-voice)
+# Default voice presets (used by Status Bar voice picker / POST /control/voice / codewhisper set-voice)
 DEFAULT_VOICE_PRESETS: list[dict[str, str]] = [
     {
         "id": "ava",

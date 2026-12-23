@@ -8,7 +8,7 @@ Covers 6 scenario groups end-to-end via real localhost Bearer-authenticated endp
 1. Multi-tab switching within the same workspace (Alpha, Beta, Gamma-Standby)
 2. Split-screen visible vs same-group covered occlusion
 3. Multi-window switching & external app focus races
-4. Mid-speech Alt+Q interrupt + multi-turn conversation + Alt+W live voice hot-switch
+4. Mid-speech Alt+Q interrupt + multi-turn conversation + live voice hot-switch
 5. Unified pause lease expiry & manual mute/unmute
 6. Real cross-edge-case checks (concurrent HTTP `/converse` across tabs, voice hot-switch
    persistence isolation, and stale blur / standby isolation invariants)
@@ -1218,7 +1218,7 @@ async def test_switch_to_external_app_pauses_and_stale_unfocused_heartbeat_canno
 
 
 # ======================================================================
-# Scenario Group 4: Mid-Speech Alt+Q Interrupt & Alt+W Live Voice Switch
+# Scenario Group 4: Mid-Speech Alt+Q Interrupt & Live Voice Hot-Switch
 # ======================================================================
 
 
@@ -1313,10 +1313,10 @@ async def test_mid_speech_alt_q_interrupt_jumps_to_listening_without_parking(tmp
 
 
 @pytest.mark.asyncio
-async def test_alt_w_live_voice_preset_cycle_and_custom_role_across_multiturn_conversation(
+async def test_live_voice_preset_cycle_and_custom_role_across_multiturn_conversation(
     tmp_path: Path,
 ) -> None:
-    """Alt+W cycles ava -> xiaochen -> meera -> ava live across turns, plus custom Xiaomo role/style & clean reset."""
+    """POST /control/voice cycles ava -> xiaochen -> meera -> ava live across turns, plus custom Xiaomo role/style & clean reset."""
     ws_path = str(tmp_path / "VoiceCycleRepo")
     ws_name = "VoiceCycleRepo"
 
@@ -1347,7 +1347,7 @@ async def test_alt_w_live_voice_preset_cycle_and_custom_role_across_multiturn_co
         assert r1.status_code == 200 and r1.json()["status"] == "ok"
         assert hub.speech.synthesized[-1] == ("Turn one.", "en-US-Ava:DragonHDV3Neural")
 
-        # Alt+W #1 -> Xiaochen HD V3
+        # Voice cycle #1 -> Xiaochen HD V3
         rv1 = await hub.client.post(
             "/control/voice",
             headers=_AUTH_HEADERS,
@@ -1362,6 +1362,8 @@ async def test_alt_w_live_voice_preset_cycle_and_custom_role_across_multiturn_co
         st1 = await hub.get_status()
         assert st1["current_voice"] == "zh-CN-Xiaochen:DragonHDV3Neural"
         assert st1["current_voice_label"] == "晓辰 (中文 HD V3)"
+        assert st1["current_voice_preset_id"] == "xiaochen"
+        assert [p["id"] for p in st1["voice_presets"]] == ["ava", "xiaochen", "meera"]
 
         # Turn 2 immediately receives Xiaochen
         r2 = await hub.client.post(
@@ -1372,7 +1374,7 @@ async def test_alt_w_live_voice_preset_cycle_and_custom_role_across_multiturn_co
         assert r2.status_code == 200 and r2.json()["status"] == "ok"
         assert hub.speech.synthesized[-1] == ("Turn two.", "zh-CN-Xiaochen:DragonHDV3Neural")
 
-        # Alt+W #2 -> Meera HD V3
+        # Voice cycle #2 -> Meera HD V3
         rv2 = await hub.client.post(
             "/control/voice",
             headers=_AUTH_HEADERS,
@@ -1391,7 +1393,7 @@ async def test_alt_w_live_voice_preset_cycle_and_custom_role_across_multiturn_co
         assert r3.status_code == 200 and r3.json()["status"] == "ok"
         assert hub.speech.synthesized[-1] == ("Turn three.", "en-IN-Meera:DragonHDV3Neural")
 
-        # Alt+W #3 -> wraps cleanly back to Ava HD V3
+        # Voice cycle #3 -> wraps cleanly back to Ava HD V3
         rv3 = await hub.client.post(
             "/control/voice",
             headers=_AUTH_HEADERS,
@@ -1770,7 +1772,7 @@ async def test_multitab_voice_hotswitch_followed_by_new_tab_enrollment_and_stand
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """After Alt+W hot-switches voice to Meera, `/control/start-voice` upgrading a standby tab works seamlessly."""
+    """After POST /control/voice hot-switches voice to Meera, `/control/start-voice` upgrading a standby tab works seamlessly."""
     from codewhisper.hub import state_machine as sm_mod
 
     ws_path = str(tmp_path / "StartVoiceRepo")

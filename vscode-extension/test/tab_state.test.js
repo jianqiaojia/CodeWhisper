@@ -8,10 +8,12 @@ const path = require("node:path");
 const test = require("node:test");
 
 const {
+  buildVoicePickerItems,
   buildVSCodeFocusPayload,
   computeClaudeTabSnapshot,
   computeToggleAction,
   findWorkspaceSession,
+  formatVoiceShortName,
   isClaudePanelTab,
   isEnrolledVoiceSession,
   pickWorkspaceSessionState,
@@ -1022,7 +1024,7 @@ test("HubClient.postVoiceControl posts exact wire payload to /control/voice and 
 
   const client = new HubClient({ dataDir: tmpDir, timeoutMs: 1000 });
 
-  // 1. Cycle preset with persist: true (exact Alt+W payload)
+  // 1. Cycle preset with persist: true
   const cycleRes = await client.postVoiceControl({ cycle: true, persist: true });
   assert.equal(cycleRes.ok, true);
   assert.equal(cycleRes.statusCode, 200);
@@ -1067,5 +1069,255 @@ test("HubClient.postVoiceControl posts exact wire payload to /control/voice and 
   assert.equal(emptyRes.ok, true);
   assert.equal(seenRequests.length, 3);
   assert.deepEqual(seenRequests[2].body, {});
+});
+
+test("formatVoiceShortName extracts compact labels from parenthesized presets and Azure ShortNames", () => {
+  // ASCII and fullwidth parenthesized labels
+  assert.equal(
+    formatVoiceShortName({
+      current_voice_label: "Ava (美式 HD V3)",
+      current_voice: "en-US-Ava:DragonHDV3Neural",
+    }),
+    "Ava"
+  );
+  assert.equal(
+    formatVoiceShortName({
+      current_voice_label: "晓辰 (中文 HD V3)",
+      current_voice: "zh-CN-Xiaochen:DragonHDV3Neural",
+    }),
+    "晓辰"
+  );
+  assert.equal(
+    formatVoiceShortName({
+      current_voice_label: "Meera（印度英语 HD V3）",
+      current_voice: "en-IN-Meera:DragonHDV3Neural",
+    }),
+    "Meera"
+  );
+
+  // Plain custom label without parentheses
+  assert.equal(
+    formatVoiceShortName({
+      current_voice_label: "My Narrator",
+      current_voice: "en-US-Andrew:DragonHDV3Neural",
+    }),
+    "My Narrator"
+  );
+
+  // Raw Azure ShortNames (when current_voice_label is empty or equals current_voice)
+  assert.equal(
+    formatVoiceShortName({
+      current_voice_label: "zh-CN-XiaomoNeural",
+      current_voice: "zh-CN-XiaomoNeural",
+    }),
+    "Xiaomo"
+  );
+  assert.equal(
+    formatVoiceShortName({
+      current_voice_label: "",
+      current_voice: "en-US-Ava:DragonHDV3Neural",
+    }),
+    "Ava"
+  );
+  assert.equal(
+    formatVoiceShortName({
+      current_voice_label: "",
+      current_voice: "en-US-EmmaMultilingualNeural",
+    }),
+    "Emma"
+  );
+
+  // Empty / missing fallbacks
+  assert.equal(formatVoiceShortName(null), "Voice");
+  assert.equal(formatVoiceShortName(undefined), "Voice");
+  assert.equal(formatVoiceShortName({ current_voice: "", current_voice_label: "" }), "Voice");
+});
+
+test("buildVoicePickerItems marks active preset, supports fallback matching, prepends custom active voice, and formats style/role detail", () => {
+  const presets = [
+    {
+      id: "ava",
+      label: "Ava (美式 HD V3)",
+      voice: "en-US-Ava:DragonHDV3Neural",
+      style: "",
+      role: "",
+      rate: "+5%",
+    },
+    {
+      id: "xiaochen",
+      label: "晓辰 (中文 HD V3)",
+      voice: "zh-CN-Xiaochen:DragonHDV3Neural",
+      style: "",
+      role: "",
+      rate: "+5%",
+    },
+    {
+      id: "xiaomo",
+      label: "晓墨 (活力少女)",
+      voice: "zh-CN-XiaomoNeural",
+      style: "cheerful",
+      role: "Girl",
+      rate: "+3%",
+    },
+  ];
+
+  // 1. Active matching by current_voice_preset_id (case-insensitive) + style/role detail string
+  const byId = buildVoicePickerItems({
+    current_voice: "zh-CN-XiaomoNeural",
+    current_voice_label: "晓墨 (活力少女)",
+    current_voice_preset_id: "XIAOMO",
+    voice_presets: presets,
+  });
+  assert.equal(byId.length, 3);
+  assert.equal(byId[0].label, "$(blank) Ava (美式 HD V3)");
+  assert.equal(byId[0].isActive, false);
+  assert.equal(byId[0].detail, undefined);
+  assert.equal(byId[2].label, "$(check) 晓墨 (活力少女)");
+  assert.equal(byId[2].description, "zh-CN-XiaomoNeural");
+  assert.equal(byId[2].detail, "style: cheerful · role: Girl");
+  assert.equal(byId[2].presetId, "xiaomo");
+  assert.equal(byId[2].rawLabel, "晓墨 (活力少女)");
+  assert.equal(byId[2].isActive, true);
+
+  // 2. Fallback matching by current_voice when current_voice_preset_id is absent
+  const byVoice = buildVoicePickerItems({
+    current_voice: "ZH-CN-XIAOCHEN:DRAGONHDV3NEURAL",
+    current_voice_label: "晓辰 (中文 HD V3)",
+    current_voice_preset_id: "",
+    voice_presets: presets,
+  });
+  assert.equal(byVoice.length, 3);
+  assert.equal(byVoice[1].isActive, true);
+  assert.equal(byVoice[1].label, "$(check) 晓辰 (中文 HD V3)");
+  assert.equal(byVoice[0].isActive, false);
+  assert.equal(byVoice[2].isActive, false);
+
+  // 3. Custom active voice not in presets -> prepended with "(Current)"
+  const withCustom = buildVoicePickerItems({
+    current_voice: "en-IN-Arjun:DragonHDV3Neural",
+    current_voice_label: "en-IN-Arjun:DragonHDV3Neural",
+    current_voice_preset_id: "",
+    voice_presets: presets,
+  });
+  assert.equal(withCustom.length, 4);
+  assert.deepEqual(withCustom[0], {
+    label: "$(check) en-IN-Arjun:DragonHDV3Neural",
+    description: "en-IN-Arjun:DragonHDV3Neural (Current)",
+    detail: undefined,
+    presetId: "",
+    voice: "en-IN-Arjun:DragonHDV3Neural",
+    rawLabel: "en-IN-Arjun:DragonHDV3Neural",
+    isActive: true,
+  });
+  assert.equal(withCustom[1].isActive, false);
+  assert.equal(withCustom[2].isActive, false);
+  assert.equal(withCustom[3].isActive, false);
+
+  // 4. Missing or empty voice_presets falls back to the 3 default presets (ava, xiaochen, meera)
+  const fallback = buildVoicePickerItems({
+    current_voice: "en-IN-Meera:DragonHDV3Neural",
+    current_voice_label: "Meera (印度英语 HD V3)",
+    voice_presets: [],
+  });
+  assert.deepEqual(
+    fallback.map((i) => i.presetId),
+    ["ava", "xiaochen", "meera"]
+  );
+  assert.equal(fallback[2].isActive, true);
+  assert.equal(fallback[2].label, "$(check) Meera (印度英语 HD V3)");
+});
+
+test("pickWorkspaceSessionState populates voiceStatusBarText strictly when showStatusBar is true", () => {
+  const ws = { workspacePath: "C:\\Projects\\CodeWhisper", workspaceName: "CodeWhisper" };
+  const baseVoice = {
+    current_voice: "zh-CN-Xiaochen:DragonHDV3Neural",
+    current_voice_label: "晓辰 (中文 HD V3)",
+    current_voice_preset_id: "xiaochen",
+  };
+
+  // Hidden cases: Hub offline, standby, idle -> strictly empty strings
+  const offline = pickWorkspaceSessionState(null, ws, "claude-voice");
+  assert.equal(offline.showStatusBar, false);
+  assert.equal(offline.voiceStatusBarText, "");
+  assert.equal(offline.voiceStatusBarTooltip, "");
+
+  const standby = pickWorkspaceSessionState(
+    {
+      ...baseVoice,
+      muted: false,
+      paused: false,
+      active_session_id: "sess-standby",
+      sessions: [
+        {
+          session_id: "sess-standby",
+          cwd: "C:\\Projects\\CodeWhisper",
+          workspace_name: "CodeWhisper",
+          tab_label: "claude-voice",
+          state: "listening",
+          enrolled_voice: false,
+        },
+      ],
+    },
+    ws,
+    "claude-voice"
+  );
+  assert.equal(standby.showStatusBar, false);
+  assert.equal(standby.voiceStatusBarText, "");
+  assert.equal(standby.voiceStatusBarTooltip, "");
+
+  const idle = pickWorkspaceSessionState(
+    {
+      ...baseVoice,
+      muted: false,
+      paused: false,
+      active_session_id: null,
+      sessions: [
+        {
+          session_id: "sess-cw",
+          cwd: "C:\\Projects\\CodeWhisper",
+          workspace_name: "CodeWhisper",
+          tab_label: "claude-voice",
+          state: "idle",
+          enrolled_voice: true,
+        },
+      ],
+    },
+    ws,
+    "claude-voice"
+  );
+  assert.equal(idle.showStatusBar, false);
+  assert.equal(idle.voiceStatusBarText, "");
+  assert.equal(idle.voiceStatusBarTooltip, "");
+
+  // Active states: speaking, listening, parked, busy -> voiceStatusBarText populated
+  for (const state of ["speaking", "listening", "parked", "busy"]) {
+    const ui = pickWorkspaceSessionState(
+      {
+        ...baseVoice,
+        muted: state === "parked",
+        paused: state === "parked",
+        active_session_id: "sess-cw",
+        sessions: [
+          {
+            session_id: "sess-cw",
+            cwd: "C:\\Projects\\CodeWhisper",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state,
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    );
+    assert.equal(ui.showStatusBar, true, `expected showStatusBar=true for ${state}`);
+    assert.equal(ui.voiceStatusBarText, "$(account) 晓辰", `expected voice text for ${state}`);
+    assert.equal(
+      ui.voiceStatusBarTooltip,
+      "CodeWhisper Voice: 晓辰 (中文 HD V3) — click to switch",
+      `expected voice tooltip for ${state}`
+    );
+  }
 });
 

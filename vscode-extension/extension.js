@@ -5,8 +5,9 @@
  *
  * UI footprint:
  * - Single dynamic mic/pause icon on Claude Code editor panel (`editor/title`)
- *   and sidebar (`view/title`) title bars, plus `Alt+Q` (toggle) and `Alt+W` (quick voice switch).
- * - Single active-only right Status Bar item (hidden whenever idle or Hub is offline).
+ *   and sidebar (`view/title`) title bars, with `Alt+Q` as the sole keyboard shortcut.
+ * - Active-only right Status Bar indicators (voice status + click-to-switch voice picker
+ *   via `codewhisper.selectVoice`), completely hidden whenever idle or Hub is offline.
  *
  * Focus & Follow-Focus:
  * - Reports exact VS Code window focus, split-screen Claude visibility, and active
@@ -19,6 +20,7 @@ const vscode = require("vscode");
 
 const { HubClient } = require("./lib/hub_client");
 const {
+  buildVoicePickerItems,
   buildVSCodeFocusPayload,
   computeClaudeTabSnapshot,
   computeToggleAction,
@@ -101,13 +103,17 @@ class CompanionController {
     this.lastVoiceActive = null;
     this.lastVoicePaused = null;
     this.voiceToastDisposable = null;
-    this.cycleChain = Promise.resolve();
+    this.voicePickerOpen = false;
 
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     this.statusBar.command = "codewhisper.toggleVoice";
     this.statusBar.hide();
 
-    this.disposables = [this.statusBar];
+    this.voiceStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
+    this.voiceStatusBar.command = "codewhisper.selectVoice";
+    this.voiceStatusBar.hide();
+
+    this.disposables = [this.statusBar, this.voiceStatusBar];
   }
 
   start(context) {
@@ -117,7 +123,7 @@ class CompanionController {
       vscode.commands.registerCommand("codewhisper.toggleVoice", () => this.handleToggleVoice()),
       vscode.commands.registerCommand("codewhisper.pauseVoice", () => this.handleToggleVoice()),
       vscode.commands.registerCommand("codewhisper.resumeVoice", () => this.handleToggleVoice()),
-      vscode.commands.registerCommand("codewhisper.cycleVoice", () => this.handleCycleVoice()),
+      vscode.commands.registerCommand("codewhisper.selectVoice", () => this.handleSelectVoice()),
       vscode.window.onDidChangeWindowState(() => this.scheduleFocusPush()),
       vscode.window.tabGroups.onDidChangeTabs(() => this.scheduleFocusPush()),
       vscode.window.tabGroups.onDidChangeTabGroups(() => this.scheduleFocusPush()),
@@ -301,6 +307,23 @@ class CompanionController {
     }
   }
 
+  _applyUiState(ui) {
+    this._setVoiceContexts(ui.voiceActive, ui.voicePaused);
+
+    if (ui.showStatusBar) {
+      this.statusBar.text = ui.statusBarText;
+      this.statusBar.tooltip = ui.statusBarTooltip;
+      this.statusBar.show();
+
+      this.voiceStatusBar.text = ui.voiceStatusBarText;
+      this.voiceStatusBar.tooltip = ui.voiceStatusBarTooltip;
+      this.voiceStatusBar.show();
+    } else {
+      this.statusBar.hide();
+      this.voiceStatusBar.hide();
+    }
+  }
+
   _renderUi() {
     if (this.disposed) {
       return;
@@ -313,15 +336,7 @@ class CompanionController {
       snapshot.active_claude_tab_label
     );
 
-    this._setVoiceContexts(ui.voiceActive, ui.voicePaused);
-
-    if (ui.showStatusBar) {
-      this.statusBar.text = ui.statusBarText;
-      this.statusBar.tooltip = ui.statusBarTooltip;
-      this.statusBar.show();
-    } else {
-      this.statusBar.hide();
-    }
+    this._applyUiState(ui);
   }
 
   async handleToggleVoice() {
@@ -395,33 +410,71 @@ class CompanionController {
     }
   }
 
-  handleCycleVoice() {
-    if (this.disposed) {
-      return Promise.resolve();
+  async handleSelectVoice() {
+    if (this.disposed || this.voicePickerOpen) {
+      return;
     }
-    const run = async () => {
+    this.voicePickerOpen = true;
+    try {
+      let status = null;
+      const statusRes = await this.client.getStatus();
       if (this.disposed) {
         return;
       }
-      const res = await this.client.postVoiceControl({ cycle: true, persist: true });
+      if (statusRes && statusRes.ok && statusRes.data && typeof statusRes.data === "object") {
+        this.hubReachable = true;
+        this.lastHubStatus = statusRes.data;
+        status = statusRes.data;
+        this._renderUi();
+      } else if (statusRes && statusRes.statusCode === 0) {
+        this.hubReachable = false;
+        this.lastHubStatus = null;
+        this._renderUi();
+        status = null;
+      } else {
+        status = this.lastHubStatus;
+      }
+
+      if (!status) {
+        this._showVoiceToast(
+          "$(account) CodeWhisper Hub offline — press Alt+Q to start voice",
+          3500
+        );
+        return;
+      }
+
+      const items = buildVoicePickerItems(status);
+      const picked = await vscode.window.showQuickPick(items, {
+        title: "CodeWhisper: Select Voice",
+        placeHolder: "Choose a voice preset (switches immediately & saves to config.json)",
+        matchOnDescription: true,
+      });
+
+      if (!picked || this.disposed) {
+        return;
+      }
+
+      if (picked.isActive) {
+        this._showVoiceToast(`$(check) Voice: ${picked.rawLabel}`, 2500);
+        return;
+      }
+
+      const payload = picked.presetId
+        ? { cycle: false, preset_id: picked.presetId, persist: true }
+        : { cycle: false, voice: picked.voice, persist: true };
+      const res = await this.client.postVoiceControl(payload);
       if (this.disposed) {
         return;
       }
+
       if (res && res.ok && res.data && res.data.ok !== false) {
         const label =
           (typeof res.data.label === "string" && res.data.label.trim()) ||
           (typeof res.data.voice === "string" && res.data.voice.trim()) ||
+          picked.rawLabel ||
           "Updated";
-        this._showVoiceToast(`$(account) Voice: ${label}`, 3500);
         await this.refreshStatus();
-        return;
-      }
-
-      if (res && res.statusCode === 0) {
-        this._showVoiceToast(
-          "$(account) CodeWhisper Hub offline — start voice (Alt+Q) or run codewhisper start-hub",
-          3500
-        );
+        this._showVoiceToast(`$(check) Voice: ${label}`, 3000);
         return;
       }
 
@@ -430,9 +483,9 @@ class CompanionController {
           ? res.data.detail.trim()
           : (res && res.error) || (res && res.statusCode ? `HTTP ${res.statusCode}` : "unavailable");
       this._showVoiceToast(`$(account) Voice switch failed (${detail})`, 3500);
-    };
-    this.cycleChain = this.cycleChain.then(run, run);
-    return this.cycleChain;
+    } finally {
+      this.voicePickerOpen = false;
+    }
   }
 
   async _startVoice(workspace, snapshot) {

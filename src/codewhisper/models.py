@@ -175,6 +175,15 @@ class VSCodeFocusRequest(BaseModel):
     overlay_suppressed: bool = True
 
 
+class VoicePresetInfo(BaseModel):
+    id: str
+    label: str
+    voice: str
+    style: str = ""
+    role: str = ""
+    rate: str = "+5%"
+
+
 class HubStatusResponse(BaseModel):
     version: str
     pid: int
@@ -194,5 +203,7 @@ class HubStatusResponse(BaseModel):
     azure_region: str = ""
     current_voice: str = ""
     current_voice_label: str = ""
+    current_voice_preset_id: str = ""
+    voice_presets: list[VoicePresetInfo] = Field(default_factory=list)
     sessions: list[SessionInfo] = Field(default_factory=list)
     queue_depth: int = 0

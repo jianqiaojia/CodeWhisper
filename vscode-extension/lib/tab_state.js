@@ -7,6 +7,179 @@
 
 const CLAUDE_PANEL_VIEW_TYPE_TOKEN = "claudeVSCodePanel";
 
+const DEFAULT_VOICE_PRESETS = [
+  {
+    id: "ava",
+    label: "Ava (美式 HD V3)",
+    voice: "en-US-Ava:DragonHDV3Neural",
+    style: "",
+    role: "",
+    rate: "+5%",
+  },
+  {
+    id: "xiaochen",
+    label: "晓辰 (中文 HD V3)",
+    voice: "zh-CN-Xiaochen:DragonHDV3Neural",
+    style: "",
+    role: "",
+    rate: "+5%",
+  },
+  {
+    id: "meera",
+    label: "Meera (印度英语 HD V3)",
+    voice: "en-IN-Meera:DragonHDV3Neural",
+    style: "",
+    role: "",
+    rate: "+5%",
+  },
+];
+
+/**
+ * Extract a compact voice display name for the active-only Status Bar item.
+ *
+ * Examples:
+ * - "Ava (美式 HD V3)" -> "Ava"
+ * - "晓辰 (中文 HD V3)" -> "晓辰"
+ * - "Meera (印度英语 HD V3)" -> "Meera"
+ * - "zh-CN-XiaomoNeural" -> "Xiaomo"
+ * - "en-US-Ava:DragonHDV3Neural" -> "Ava"
+ *
+ * @param {any | null | undefined} status
+ * @returns {string}
+ */
+function formatVoiceShortName(status) {
+  if (!status || typeof status !== "object") {
+    return "Voice";
+  }
+
+  const rawLabel =
+    typeof status.current_voice_label === "string" ? status.current_voice_label.trim() : "";
+  const rawVoice =
+    typeof status.current_voice === "string" ? status.current_voice.trim() : "";
+
+  if (rawLabel) {
+    const parenIdx = rawLabel.search(/[(\uff08]/);
+    if (parenIdx > 0) {
+      const prefix = rawLabel.slice(0, parenIdx).trim();
+      if (prefix) {
+        return prefix;
+      }
+    }
+    // If label is not just a raw Azure ShortName, return it directly.
+    if (!/^[a-z]{2,3}-[A-Z]{2,4}-/.test(rawLabel)) {
+      return rawLabel;
+    }
+  }
+
+  const azureName = rawVoice || rawLabel;
+  if (azureName) {
+    const stripped = azureName
+      .replace(/^[a-z]{2,3}-[A-Z]{2,4}-/, "")
+      .replace(/:.*$/, "")
+      .replace(/(?:MultilingualNeural|Neural)$/, "")
+      .trim();
+    if (stripped) {
+      return stripped;
+    }
+    return azureName;
+  }
+
+  return "Voice";
+}
+
+/**
+ * Build VS Code QuickPick items for the active-only Status Bar voice selector.
+ *
+ * @param {any | null | undefined} status
+ * @returns {Array<{
+ *   label: string,
+ *   description: string,
+ *   detail?: string,
+ *   presetId: string,
+ *   voice: string,
+ *   rawLabel: string,
+ *   isActive: boolean
+ * }>}
+ */
+function buildVoicePickerItems(status) {
+  const safeStatus = status && typeof status === "object" ? status : {};
+  const rawPresets =
+    Array.isArray(safeStatus.voice_presets) && safeStatus.voice_presets.length > 0
+      ? safeStatus.voice_presets
+      : DEFAULT_VOICE_PRESETS;
+
+  const currentPresetId = normalizeLabel(safeStatus.current_voice_preset_id);
+  const currentVoice = normalizeLabel(safeStatus.current_voice);
+  const currentVoiceRaw =
+    typeof safeStatus.current_voice === "string" ? safeStatus.current_voice.trim() : "";
+  const currentVoiceLabelRaw =
+    typeof safeStatus.current_voice_label === "string"
+      ? safeStatus.current_voice_label.trim()
+      : "";
+
+  let matchedAny = false;
+  const items = [];
+
+  for (const rawPreset of rawPresets) {
+    if (!rawPreset || typeof rawPreset !== "object") {
+      continue;
+    }
+    const presetId = typeof rawPreset.id === "string" ? rawPreset.id.trim() : "";
+    const voice = typeof rawPreset.voice === "string" ? rawPreset.voice.trim() : "";
+    const rawLabel =
+      (typeof rawPreset.label === "string" && rawPreset.label.trim()) || voice || presetId;
+    if (!rawLabel && !voice) {
+      continue;
+    }
+
+    const style = typeof rawPreset.style === "string" ? rawPreset.style.trim() : "";
+    const role = typeof rawPreset.role === "string" ? rawPreset.role.trim() : "";
+
+    let isActive = false;
+    if (currentPresetId) {
+      isActive = normalizeLabel(presetId) === currentPresetId;
+    } else if (currentVoice) {
+      isActive = normalizeLabel(voice) === currentVoice;
+    }
+    if (isActive) {
+      matchedAny = true;
+    }
+
+    const extraParts = [];
+    if (style) {
+      extraParts.push(`style: ${style}`);
+    }
+    if (role) {
+      extraParts.push(`role: ${role}`);
+    }
+
+    items.push({
+      label: `${isActive ? "$(check)" : "$(blank)"} ${rawLabel}`,
+      description: voice,
+      detail: extraParts.length ? extraParts.join(" · ") : undefined,
+      presetId,
+      voice,
+      rawLabel,
+      isActive,
+    });
+  }
+
+  if (currentVoiceRaw && !matchedAny) {
+    const customLabel = currentVoiceLabelRaw || currentVoiceRaw;
+    items.unshift({
+      label: `$(check) ${customLabel}`,
+      description: `${currentVoiceRaw} (Current)`,
+      detail: undefined,
+      presetId: "",
+      voice: currentVoiceRaw,
+      rawLabel: customLabel,
+      isActive: true,
+    });
+  }
+
+  return items;
+}
+
 /**
  * Normalize a filesystem path for cross-platform case-insensitive comparison on Windows
  * while keeping POSIX paths cleanly canonicalized.
@@ -361,6 +534,8 @@ function findWorkspaceSession(status, workspace, activeClaudeTabLabel = "") {
  *   showStatusBar: boolean,
  *   statusBarText: string,
  *   statusBarTooltip: string,
+ *   voiceStatusBarText: string,
+ *   voiceStatusBarTooltip: string,
  *   session: any | null
  * }}
  */
@@ -371,6 +546,8 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
     showStatusBar: false,
     statusBarText: "",
     statusBarTooltip: "",
+    voiceStatusBarText: "",
+    voiceStatusBarTooltip: "",
     session: null,
   };
 
@@ -394,6 +571,14 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
     return hidden;
   }
 
+  const shortVoice = formatVoiceShortName(status);
+  const fullVoiceLabel =
+    (typeof status.current_voice_label === "string" && status.current_voice_label.trim()) ||
+    (typeof status.current_voice === "string" && status.current_voice.trim()) ||
+    shortVoice;
+  const voiceStatusBarText = `$(account) ${shortVoice}`;
+  const voiceStatusBarTooltip = `CodeWhisper Voice: ${fullVoiceLabel} — click to switch`;
+
   if (state === "speaking" && !isHubPaused) {
     return {
       voiceActive: true,
@@ -401,6 +586,8 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
       showStatusBar: true,
       statusBarText: "$(unmute) Speaking",
       statusBarTooltip: "CodeWhisper: Speaking — click or press Alt+Q to interrupt and speak",
+      voiceStatusBarText,
+      voiceStatusBarTooltip,
       session,
     };
   }
@@ -412,6 +599,8 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
       showStatusBar: true,
       statusBarText: "$(mic) Listening",
       statusBarTooltip: "CodeWhisper: Listening — click or press Alt+Q to pause",
+      voiceStatusBarText,
+      voiceStatusBarTooltip,
       session,
     };
   }
@@ -433,6 +622,8 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
       showStatusBar: true,
       statusBarText: "$(debug-pause) Voice Paused",
       statusBarTooltip: tooltip,
+      voiceStatusBarText,
+      voiceStatusBarTooltip,
       session,
     };
   }
@@ -444,6 +635,8 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
       showStatusBar: true,
       statusBarText: "$(sync~spin) Voice Busy",
       statusBarTooltip: "CodeWhisper: Claude is working — click or press Alt+Q to pause before reply",
+      voiceStatusBarText,
+      voiceStatusBarTooltip,
       session,
     };
   }
@@ -503,8 +696,11 @@ function computeToggleAction(status, workspace, activeClaudeTabLabel = "") {
 
 module.exports = {
   CLAUDE_PANEL_VIEW_TYPE_TOKEN,
+  DEFAULT_VOICE_PRESETS,
   normalizePath,
   normalizeLabel,
+  formatVoiceShortName,
+  buildVoicePickerItems,
   isClaudePanelTab,
   isEnrolledVoiceSession,
   computeClaudeTabSnapshot,

@@ -45,6 +45,7 @@ from codewhisper.models import (
     SpeechProviderKind,
     StartVoiceRequest,
     StopHookRequest,
+    VoicePresetInfo,
     VoiceSwitchControlRequest,
     VSCodeFocusRequest,
 )
@@ -1420,14 +1421,18 @@ class VoiceHubEngine:
                 return preset
         return None
 
-    def _resolve_current_voice_label(self) -> tuple[str, str]:
+    def _resolve_current_voice_info(self) -> tuple[str, str, str]:
         voice = (self.config.azure.default_voice or "").strip()
         style = (self.config.azure.voice_style or "").strip()
         role = (self.config.azure.voice_role or "").strip()
         matched = self._match_voice_preset(voice, style, role)
         if matched is not None:
-            return voice, matched.label
-        return voice, voice
+            return voice, matched.label, matched.id
+        return voice, voice, ""
+
+    def _resolve_current_voice_label(self) -> tuple[str, str]:
+        voice, label, _preset_id = self._resolve_current_voice_info()
+        return voice, label
 
     @staticmethod
     def _validate_voice_field(name: str, value: str, *, allow_empty: bool = False) -> str:
@@ -3037,7 +3042,20 @@ class VoiceHubEngine:
             w.overlay_suppressed for w in fresh_windows
         )
         paused = self.muted or self.paused_non_vscode or self.paused_hidden_claude
-        current_voice, current_voice_label = self._resolve_current_voice_label()
+        current_voice, current_voice_label, current_voice_preset_id = (
+            self._resolve_current_voice_info()
+        )
+        voice_presets = [
+            VoicePresetInfo(
+                id=p.id,
+                label=p.label,
+                voice=p.voice,
+                style=p.style,
+                role=p.role,
+                rate=p.rate,
+            )
+            for p in self._effective_voice_presets()
+        ]
         return HubStatusResponse(
             version=__version__,
             pid=os.getpid(),
@@ -3057,6 +3075,8 @@ class VoiceHubEngine:
             azure_region=self.config.azure.region,
             current_voice=current_voice,
             current_voice_label=current_voice_label,
+            current_voice_preset_id=current_voice_preset_id,
+            voice_presets=voice_presets,
             sessions=[s.model_copy(deep=True) for s in self.sessions.values()],
             queue_depth=self._tts_queue.qsize(),
         )

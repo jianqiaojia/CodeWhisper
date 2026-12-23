@@ -2867,10 +2867,15 @@ async def test_set_or_cycle_voice_presets_custom_voice_validation_and_safe_persi
     s1 = engine.register_session(RegisterSessionRequest(session_id="tab-1", cwd=r"C:\Personal\CodeWhisper"))
     s2 = engine.register_session(RegisterSessionRequest(session_id="tab-2", cwd=r"C:\Personal\F"))
 
-    # Initial status reports current_voice and current_voice_label from default Ava preset
+    # Initial status reports current_voice, current_voice_label, current_voice_preset_id, and voice_presets
     st0 = engine.get_status()
     assert st0.current_voice == "en-US-Ava:DragonHDV3Neural"
     assert st0.current_voice_label == "Ava (美式 HD V3)"
+    assert st0.current_voice_preset_id == "ava"
+    assert [p.id for p in st0.voice_presets] == ["ava", "xiaochen", "meera"]
+    assert st0.voice_presets[0].label == "Ava (美式 HD V3)"
+    assert st0.voice_presets[1].label == "晓辰 (中文 HD V3)"
+    assert st0.voice_presets[2].label == "Meera (印度英语 HD V3)"
 
     # 1. Cycle presets: ava -> xiaochen -> meera -> ava
     r1 = engine.set_or_cycle_voice(VoiceSwitchControlRequest(cycle=True, persist=True))
@@ -2892,11 +2897,13 @@ async def test_set_or_cycle_voice_presets_custom_voice_validation_and_safe_persi
     assert r2["voice"] == "en-IN-Meera:DragonHDV3Neural"
     assert r2["label"] == "Meera (印度英语 HD V3)"
     assert r2["persisted"] is True
+    assert engine.get_status().current_voice_preset_id == "meera"
 
     r3 = engine.set_or_cycle_voice(VoiceSwitchControlRequest(cycle=True, persist=False))
     assert r3["preset_id"] == "ava"
     assert r3["voice"] == "en-US-Ava:DragonHDV3Neural"
     assert r3["persisted"] is False
+    assert engine.get_status().current_voice_preset_id == "ava"
 
     # Config on disk still has Meera (from r2) and preserved unrelated keys untouched!
     saved = json.loads(cfg_file.read_text(encoding="utf-8"))
@@ -2912,6 +2919,7 @@ async def test_set_or_cycle_voice_presets_custom_voice_validation_and_safe_persi
     assert r_pre["voice"] == "zh-CN-Xiaochen:DragonHDV3Neural"
     assert r_pre["rate"] == "+8%"
     assert r_pre["persisted"] is True
+    assert engine.get_status().current_voice_preset_id == "xiaochen"
 
     # 3. Explicit custom voice + style + role + rate
     r_custom = engine.set_or_cycle_voice(
@@ -2933,8 +2941,11 @@ async def test_set_or_cycle_voice_presets_custom_voice_validation_and_safe_persi
         "rate": "+3%",
         "persisted": True,
     }
-    assert engine.get_status().current_voice == "zh-CN-XiaomoNeural"
-    assert engine.get_status().current_voice_label == "zh-CN-XiaomoNeural"
+    st_custom = engine.get_status()
+    assert st_custom.current_voice == "zh-CN-XiaomoNeural"
+    assert st_custom.current_voice_label == "zh-CN-XiaomoNeural"
+    assert st_custom.current_voice_preset_id == ""
+    assert [p.id for p in st_custom.voice_presets] == ["ava", "xiaochen", "meera"]
 
     # Switching to another raw voice without explicit style/role resets style/role to ""
     r_reset = engine.set_or_cycle_voice(

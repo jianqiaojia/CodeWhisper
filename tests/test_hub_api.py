@@ -905,7 +905,8 @@ def test_control_voice_endpoint_security_cycle_preset_custom_and_status_fields(
         == 403
     )
 
-    # 2. Register a session and verify GET /status exposes current_voice + current_voice_label
+    # 2. Register a session and verify GET /status exposes current_voice, current_voice_label,
+    #    current_voice_preset_id, and all configured voice_presets
     assert (
         client.post(
             "/sessions/register",
@@ -917,6 +918,11 @@ def test_control_voice_endpoint_security_cycle_preset_custom_and_status_fields(
     st0 = client.get("/status", headers=auth).json()
     assert st0["current_voice"] == "en-US-Ava:DragonHDV3Neural"
     assert st0["current_voice_label"] == "Ava (美式 HD V3)"
+    assert st0["current_voice_preset_id"] == "ava"
+    assert [p["id"] for p in st0["voice_presets"]] == ["ava", "xiaochen", "meera"]
+    assert st0["voice_presets"][0]["voice"] == "en-US-Ava:DragonHDV3Neural"
+    assert st0["voice_presets"][1]["voice"] == "zh-CN-Xiaochen:DragonHDV3Neural"
+    assert st0["voice_presets"][2]["voice"] == "en-IN-Meera:DragonHDV3Neural"
 
     # 3. POST /control/voice with empty body defaults to cycle=True (Ava -> Xiaochen)
     r_cyc = client.post("/control/voice", headers=auth)
@@ -947,6 +953,22 @@ def test_control_voice_endpoint_security_cycle_preset_custom_and_status_fields(
     st_meera = client.get("/status", headers=auth).json()
     assert st_meera["current_voice"] == "en-IN-Meera:DragonHDV3Neural"
     assert st_meera["current_voice_label"] == "Meera (印度英语 HD V3)"
+    assert st_meera["current_voice_preset_id"] == "meera"
+    assert [p["id"] for p in st_meera["voice_presets"]] == ["ava", "xiaochen", "meera"]
+
+    # 4b. Select custom voice -> current_voice_preset_id becomes "" while voice_presets remains intact
+    r_custom = client.post(
+        "/control/voice",
+        headers=auth,
+        json={"voice": "zh-CN-XiaomoNeural", "style": "cheerful", "role": "Girl", "persist": True},
+    )
+    assert r_custom.status_code == 200
+    assert r_custom.json()["preset_id"] == ""
+    st_custom = client.get("/status", headers=auth).json()
+    assert st_custom["current_voice"] == "zh-CN-XiaomoNeural"
+    assert st_custom["current_voice_label"] == "zh-CN-XiaomoNeural"
+    assert st_custom["current_voice_preset_id"] == ""
+    assert [p["id"] for p in st_custom["voice_presets"]] == ["ava", "xiaochen", "meera"]
 
     # 5. Unknown preset_id or malformed voice -> HTTP 400
     assert (
