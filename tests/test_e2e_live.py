@@ -89,8 +89,12 @@ async def test_live_azure_speech_f0_and_hub_mcp_hook_e2e(tmp_path: Path):
         encoding="utf-8",
     )
 
-    # Ensure isolated config allows `personal_ws` (and `tmp_path`) while corporate git remote still blocks `corp_ws`
+    # Ensure isolated config allows `personal_ws` (and `tmp_path`) while corporate git remote still blocks `corp_ws`.
+    # Disable follow_focus by default in the isolated test Hub so Win32 FocusWatcher polling
+    # whatever desktop window is active during pytest cannot pause `/converse`.
     cfg_data: dict = json.loads(isolated_cfg_path.read_text(encoding="utf-8")) if isolated_cfg_path.is_file() else {}
+    hub_data = cfg_data.setdefault("hub", {})
+    hub_data["follow_focus"] = False
     compliance_data = cfg_data.setdefault("compliance", {})
     allowed_paths = list(compliance_data.get("personal_azure_allowed_paths") or [])
     if str(personal_ws) not in allowed_paths:
@@ -182,6 +186,51 @@ async def test_live_azure_speech_f0_and_hub_mcp_hook_e2e(tmp_path: Path):
             assert cj["status"] == "ok"
             assert "500" in cj["transcript"]
             assert cj["pronunciation"] is not None
+
+            # Live /control/vscode-focus companion round-trip (visible vs covered Claude tab)
+            await cli.post(f"{base}/control/follow-focus", headers=hdr, json={"enabled": True})
+            vf_vis = await cli.post(
+                f"{base}/control/vscode-focus",
+                headers=hdr,
+                json={
+                    "window_id": "live-e2e-win",
+                    "workspace_path": str(personal_ws),
+                    "workspace_name": personal_ws.name,
+                    "window_focused": True,
+                    "has_claude_tabs": True,
+                    "claude_visible": True,
+                    "active_claude_tab_label": "claude-live",
+                    "visible_claude_tabs": ["claude-live"],
+                    "all_claude_tab_labels": ["claude-live"],
+                    "overlay_suppressed": True,
+                },
+            )
+            assert vf_vis.status_code == 200
+            vf_vis_j = vf_vis.json()
+            assert vf_vis_j["companion_connected"] is True
+            assert vf_vis_j["paused_hidden_claude"] is False
+
+            vf_hid = await cli.post(
+                f"{base}/control/vscode-focus",
+                headers=hdr,
+                json={
+                    "window_id": "live-e2e-win",
+                    "workspace_path": str(personal_ws),
+                    "workspace_name": personal_ws.name,
+                    "window_focused": True,
+                    "has_claude_tabs": True,
+                    "claude_visible": False,
+                    "active_claude_tab_label": "claude-live",
+                    "visible_claude_tabs": [],
+                    "all_claude_tab_labels": ["claude-live"],
+                    "overlay_suppressed": True,
+                },
+            )
+            assert vf_hid.status_code == 200
+            vf_hid_j = vf_hid.json()
+            assert vf_hid_j["companion_connected"] is True
+            assert vf_hid_j["paused_hidden_claude"] is True
+            await cli.post(f"{base}/control/follow-focus", headers=hdr, json={"enabled": False})
 
             # Real stdio MCP client handshake against `codewhisper-mcp.exe`
             server_params = StdioServerParameters(

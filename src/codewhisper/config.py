@@ -10,7 +10,7 @@ import re
 import secrets
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -73,9 +73,12 @@ class AudioSettings(BaseModel):
     pre_roll_ms: int = 300
     play_chimes: bool = True
     barge_in_enabled: bool = True
+    barge_in_mode: Literal["auto", "always", "off"] = "auto"
     barge_in_energy_threshold: float = 0.025
     barge_in_consecutive_chunks: int = 3
     barge_in_grace_ms: int = 250
+    barge_in_echo_ratio_threshold: float = 0.22
+    barge_in_echo_calib_chunks: int = 3
 
 
 class SummarizerSettings(BaseModel):

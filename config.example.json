@@ -44,9 +44,12 @@
     "pre_roll_ms": 300,
     "play_chimes": true,
     "barge_in_enabled": true,
+    "barge_in_mode": "auto",
     "barge_in_energy_threshold": 0.025,
     "barge_in_consecutive_chunks": 3,
-    "barge_in_grace_ms": 250
+    "barge_in_grace_ms": 250,
+    "barge_in_echo_ratio_threshold": 0.22,
+    "barge_in_echo_calib_chunks": 3
   },
   "summarizer": {
     "base_url": "http://127.0.0.1:23333/api/anthropic",

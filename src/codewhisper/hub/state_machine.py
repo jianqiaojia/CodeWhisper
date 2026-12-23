@@ -1532,6 +1532,7 @@ class VoiceHubEngine:
                             req.expect_reply
                             and req.test_audio_wav_b64 is None
                             and self.config.audio.barge_in_enabled
+                            and self.config.audio.barge_in_mode != "off"
                             and hasattr(self._audio, "play_wav_with_barge_in")
                         )
                         if req.test_audio_wav_b64 is not None:

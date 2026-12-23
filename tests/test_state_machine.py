@@ -1960,3 +1960,36 @@ async def test_zero_gap_manual_mute_unmute_during_tts_skips_replay_and_preserves
     assert audio.play_calls == 1
     assert audio.record_calls == 1
     await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_converse_barge_in_mode_off_skips_barge_in_and_uses_interruptible_playback() -> None:
+    cfg = _make_config()
+    cfg.audio.barge_in_enabled = True
+    cfg.audio.barge_in_mode = "off"
+    barge_wav = generate_chime_wav(freq_hz=660.0, duration_ms=50)
+    audio = BargeInFakeAudioManager(barge_wav=barge_wav)
+    azure = FakeSpeechProvider(transcripts=["recorded normally"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    resp = await engine.converse(
+        ConverseRequest(
+            session_id="s-cw",
+            cwd=r"C:\Personal\CodeWhisper",
+            say="Barge-in is turned off.",
+            expect_reply=True,
+        )
+    )
+    assert resp.status == "ok"
+    assert resp.transcript == "recorded normally"
+    assert audio.barge_calls == 0
+    assert audio.play_calls == 1
+    assert audio.record_calls == 1
+    await engine.shutdown()

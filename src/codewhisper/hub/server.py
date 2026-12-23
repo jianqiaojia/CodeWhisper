@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+import hashlib
 import hmac
 import logging
 import os
@@ -47,6 +48,26 @@ logger = logging.getLogger(__name__)
 
 HUB_MUTEX_NAME = r"Local\CodeWhisperVoiceHubMutex"
 _ERROR_ALREADY_EXISTS = 183
+
+
+def _resolve_hub_mutex_name() -> str:
+    """Resolve the singleton Windows named mutex for the Voice Hub.
+
+    - Default user installation (CODEWHISPER_HUB_MUTEX_NAME and CODEWHISPER_DATA_DIR unset)
+      uses the exact global `HUB_MUTEX_NAME` to preserve singleton behavior.
+    - Explicit `CODEWHISPER_HUB_MUTEX_NAME` overrides the mutex name directly.
+    - Isolated/sandbox runs setting `CODEWHISPER_DATA_DIR` automatically scope the mutex
+      with a short SHA-256 suffix so tests never collide with a live user Hub.
+    """
+    explicit = os.environ.get("CODEWHISPER_HUB_MUTEX_NAME", "").strip()
+    if explicit:
+        return explicit
+    data_dir = os.environ.get("CODEWHISPER_DATA_DIR", "").strip()
+    if data_dir:
+        norm = os.path.normcase(os.path.abspath(os.path.expandvars(os.path.expanduser(data_dir))))
+        suffix = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+        return f"{HUB_MUTEX_NAME}_{suffix}"
+    return HUB_MUTEX_NAME
 
 
 class MuteControlRequest(BaseModel):
@@ -374,7 +395,7 @@ def main(
     host = raw_host
     port = int(config.hub.port)
 
-    mutex = _WindowsNamedMutex(HUB_MUTEX_NAME)
+    mutex = _WindowsNamedMutex(_resolve_hub_mutex_name())
     if not mutex.acquire():
         logger.info("CodeWhisper Voice Hub is already running; exiting duplicate instance.")
         return 0

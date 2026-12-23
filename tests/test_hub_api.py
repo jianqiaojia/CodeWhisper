@@ -453,3 +453,134 @@ def test_cli_install_claude_upgrades_mcp_tool_timeout_to_300000(
     assert rc2 == 0
     preserved = json.loads(settings_path.read_text(encoding="utf-8"))
     assert preserved["env"]["MCP_TOOL_TIMEOUT"] == "600000"
+
+
+def test_cli_install_claude_writes_forward_slash_hook_commands_for_git_bash(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    import json
+    from pathlib import Path
+
+    from codewhisper import cli
+
+    fake_home = Path(tmp_path)
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(
+        cli,
+        "_resolve_script_command",
+        lambda script_name, fallback_module: (
+            (r"Q:\CodeWhisper\.venv\Scripts\codewhisper-mcp.exe", [])
+            if script_name == "codewhisper-mcp"
+            else (r"Q:\CodeWhisper\.venv\Scripts\codewhisper-hook.exe", [])
+        ),
+    )
+
+    rc = cli.main(["install-claude"])
+    assert rc == 0
+
+    settings_path = fake_home / ".claude" / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    stop_cmd = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+    notify_cmd = settings["hooks"]["Notification"][0]["hooks"][0]["command"]
+
+    assert "\\" not in stop_cmd
+    assert "\\" not in notify_cmd
+    assert stop_cmd == "Q:/CodeWhisper/.venv/Scripts/codewhisper-hook.exe stop"
+    assert notify_cmd == "Q:/CodeWhisper/.venv/Scripts/codewhisper-hook.exe notify"
+
+
+def test_cli_install_claude_migrates_legacy_backslash_hooks_and_quotes_metacharacters(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    import json
+    from pathlib import Path
+
+    from codewhisper import cli
+
+    fake_home = Path(tmp_path)
+    claude_dir = fake_home / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = claude_dir / "settings.json"
+
+    # Seed legacy backslash hook entries plus an unrelated hook to verify idempotent in-place migration
+    legacy_settings = {
+        "hooks": {
+            "Stop": [
+                {
+                    "hooks": [
+                        {"type": "command", "command": r"Q:\CodeWhisper\.venv\Scripts\codewhisper-hook.exe stop", "timeout": 5},
+                        {"type": "command", "command": "echo keep-me", "timeout": 5},
+                    ]
+                }
+            ],
+            "Notification": [
+                {
+                    "hooks": [
+                        {"type": "command", "command": r"Q:\CodeWhisper\.venv\Scripts\codewhisper-hook.exe notify", "timeout": 5},
+                    ]
+                }
+            ],
+        }
+    }
+    settings_path.write_text(json.dumps(legacy_settings), encoding="utf-8")
+
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(
+        cli,
+        "_resolve_script_command",
+        lambda script_name, fallback_module: (
+            (r"C:\Program Files (x86)\CodeWhisper\codewhisper-mcp.exe", [])
+            if script_name == "codewhisper-mcp"
+            else (r"C:\Program Files (x86)\CodeWhisper\codewhisper-hook.exe", [])
+        ),
+    )
+
+    rc = cli.main(["install-claude"])
+    assert rc == 0
+
+    migrated = json.loads(settings_path.read_text(encoding="utf-8"))
+    stop_hooks = migrated["hooks"]["Stop"][0]["hooks"]
+    notify_hooks = migrated["hooks"]["Notification"][0]["hooks"]
+
+    # Idempotent in-place migration: count unchanged and unrelated hook preserved
+    assert len(migrated["hooks"]["Stop"]) == 1
+    assert len(stop_hooks) == 2
+    assert stop_hooks[1]["command"] == "echo keep-me"
+    assert stop_hooks[0]["command"] == '"C:/Program Files (x86)/CodeWhisper/codewhisper-hook.exe" stop'
+    assert notify_hooks[0]["command"] == '"C:/Program Files (x86)/CodeWhisper/codewhisper-hook.exe" notify'
+
+    # Also verify non-space metacharacter (e.g. '&' or '(x86)' without space) triggers double-quoting
+    monkeypatch.setattr(
+        cli,
+        "_resolve_script_command",
+        lambda script_name, fallback_module: (
+            (r"C:\Tools&Apps\codewhisper-mcp.exe", [])
+            if script_name == "codewhisper-mcp"
+            else (r"C:\Tools&Apps\codewhisper-hook.exe", [])
+        ),
+    )
+    rc2 = cli.main(["install-claude"])
+    assert rc2 == 0
+    migrated2 = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert migrated2["hooks"]["Stop"][0]["hooks"][0]["command"] == '"C:/Tools&Apps/codewhisper-hook.exe" stop'
+    assert migrated2["hooks"]["Notification"][0]["hooks"][0]["command"] == '"C:/Tools&Apps/codewhisper-hook.exe" notify'
+
+
+def test_resolve_hub_mutex_name_default_data_dir_and_explicit_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    monkeypatch.delenv("CODEWHISPER_HUB_MUTEX_NAME", raising=False)
+    monkeypatch.delenv("CODEWHISPER_DATA_DIR", raising=False)
+    assert hub_server._resolve_hub_mutex_name() == hub_server.HUB_MUTEX_NAME
+
+    monkeypatch.setenv("CODEWHISPER_DATA_DIR", str(tmp_path))
+    scoped = hub_server._resolve_hub_mutex_name()
+    assert scoped.startswith(f"{hub_server.HUB_MUTEX_NAME}_")
+    assert len(scoped) == len(hub_server.HUB_MUTEX_NAME) + 1 + 8
+    assert scoped != hub_server.HUB_MUTEX_NAME
+
+    monkeypatch.setenv("CODEWHISPER_HUB_MUTEX_NAME", r"Local\CustomCodeWhisperMutex")
+    assert hub_server._resolve_hub_mutex_name() == r"Local\CustomCodeWhisperMutex"

@@ -330,7 +330,15 @@ class AudioDeviceManager:
         stop_event: threading.Event,
         cfg: AudioSettings,
     ) -> tuple[bool, bytes | None]:
-        """Play WAV audio while monitoring the microphone in callback mode for headphone barge-in.
+        """Play WAV audio while monitoring the microphone in callback mode for voice barge-in.
+
+        Supports three effective modes via `cfg.barge_in_enabled` and `cfg.barge_in_mode`:
+          - `"off"` (or `barge_in_enabled=False`): delegates to `play_wav_interruptible`.
+          - `"always"`: fixed-threshold voice barge-in (headphones / hardware AEC).
+          - `"auto"` (default): compares recent playback output RMS against microphone RMS
+            during the grace window (or initial audible post-grace callbacks for slow-starting
+            MME/RDP devices) and suppresses voice barge-in for the utterance if acoustic
+            speaker echo is detected.
 
         Single-threaded stream ownership inside `self._io_lock` — no blocking `InputStream.read()`
         background thread is spawned. Callback pushes raw int16 PCM bytes into a `SimpleQueue`
@@ -341,7 +349,8 @@ class AudioDeviceManager:
             `(False, wav_bytes)` when user voice barge-in cuts playback and captures a complete utterance,
             `(False, None)` when preempted externally via `stop_event`.
         """
-        if not cfg.barge_in_enabled or stop_event.is_set():
+        effective_mode = "off" if (not cfg.barge_in_enabled or cfg.barge_in_mode == "off") else cfg.barge_in_mode
+        if effective_mode == "off" or stop_event.is_set():
             completed = self.play_wav_interruptible(wav_bytes, stop_event, chunk_ms=cfg.chunk_ms)
             return completed, None
 
@@ -360,6 +369,9 @@ class AudioDeviceManager:
         required_consecutive = max(1, int(cfg.barge_in_consecutive_chunks))
         barge_threshold = float(cfg.barge_in_energy_threshold)
         vad_threshold = float(cfg.vad_energy_threshold)
+        echo_ratio_threshold = float(cfg.barge_in_echo_ratio_threshold)
+        echo_calib_chunks = max(2, int(cfg.barge_in_echo_calib_chunks))
+        audible_out_rms_floor = 0.015
 
         with self._io_lock:
             for attempt in range(2):
@@ -376,6 +388,13 @@ class AudioDeviceManager:
                 pre_roll: collections.deque[bytes] = collections.deque(maxlen=pre_roll_chunks)
                 trigger_chunks: list[bytes] = []
                 consecutive_loud = 0
+
+                recent_out_rms: collections.deque[float] = collections.deque(maxlen=12)
+                calib_samples: list[tuple[float, float]] = []
+                grace_calib_count = 0
+                echo_calibrated = effective_mode != "auto"
+                echo_suppressed = False
+                effective_threshold = barge_threshold
 
                 def _on_input(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
                     _ = frames, time_info, status
@@ -436,24 +455,90 @@ class AudioDeviceManager:
                 last_speech_ts = 0.0
                 captured_chunks: list[bytes] = []
 
+                def _finalize_echo_calibration() -> None:
+                    nonlocal echo_calibrated, echo_suppressed, effective_threshold, in_stream
+                    echo_calibrated = True
+                    if not calib_samples:
+                        effective_threshold = barge_threshold
+                        return
+                    # Evaluate the tail window of the most recent `echo_calib_chunks` audible
+                    # chunks so early pre-echo room silence (before acoustic/RDP round-trip
+                    # reaches the mic) cannot dilute late-grace speaker echo.
+                    eval_samples = calib_samples[-echo_calib_chunks:]
+                    median_mic = float(np.median([m for m, _ in eval_samples]))
+                    median_ratio = float(np.median([r for _, r in eval_samples]))
+                    if (
+                        median_mic >= barge_threshold * 0.7
+                        and median_ratio >= echo_ratio_threshold
+                    ):
+                        echo_suppressed = True
+                        logger.info(
+                            "Acoustic echo detected during playback (median_mic=%.4f, ratio=%.2f); "
+                            "auto-suppressing voice barge-in for this utterance",
+                            median_mic,
+                            median_ratio,
+                        )
+                        self._close_stream_abort(in_stream)
+                        in_stream = None
+                    else:
+                        effective_threshold = max(barge_threshold, median_mic * 2.5)
+
                 def _drain_pending_input() -> bool:
                     nonlocal consecutive_loud, speech_start_ts, last_speech_ts
-                    if in_stream is None:
+                    nonlocal grace_calib_count, echo_calibrated, effective_threshold
+                    if in_stream is None or echo_suppressed:
                         return False
                     while True:
                         try:
                             chunk_ts, raw_chunk = audio_q.get_nowait()
                         except queue.Empty:
                             return False
+
+                        arr = np.frombuffer(raw_chunk, dtype="<i2")
+                        rms = _rms_int16(arr)
+                        ref_out_rms = max(recent_out_rms) if recent_out_rms else 0.0
+
                         if (chunk_ts - playback_start_ts) < grace_sec:
                             pre_roll.append(raw_chunk)
                             consecutive_loud = 0
                             trigger_chunks.clear()
+                            if effective_mode == "auto" and not echo_calibrated and ref_out_rms >= audible_out_rms_floor:
+                                calib_samples.append((rms, rms / max(ref_out_rms, 1e-4)))
+                                grace_calib_count += 1
                             continue
 
-                        arr = np.frombuffer(raw_chunk, dtype="<i2")
-                        rms = _rms_int16(arr)
-                        if rms >= barge_threshold:
+                        if effective_mode == "auto" and not echo_calibrated:
+                            if grace_calib_count >= min(2, echo_calib_chunks):
+                                _finalize_echo_calibration()
+                                if echo_suppressed:
+                                    return False
+                            elif ref_out_rms >= audible_out_rms_floor:
+                                # Post-grace calibration (~90ms on the first audible callbacks when
+                                # grace had <2 audible samples, e.g. slow-starting MME RDP input or
+                                # WAV leading silence): collect up to `echo_calib_chunks` audible
+                                # callbacks, exiting early once a majority are clearly non-echo so
+                                # immediate headphone speech is never consumed by calibration.
+                                calib_samples.append((rms, rms / max(ref_out_rms, 1e-4)))
+                                pre_roll.append(raw_chunk)
+                                consecutive_loud = 0
+                                trigger_chunks.clear()
+                                majority = (echo_calib_chunks // 2) + 1
+                                mic_low_count = sum(1 for m, _ in calib_samples if m < barge_threshold * 0.7)
+                                ratio_low_count = sum(1 for _, r in calib_samples if r < echo_ratio_threshold)
+                                if (
+                                    len(calib_samples) >= echo_calib_chunks
+                                    or mic_low_count >= majority
+                                    or ratio_low_count >= majority
+                                ):
+                                    _finalize_echo_calibration()
+                                    if echo_suppressed:
+                                        return False
+                                continue
+                            # While playback is still below `audible_out_rms_floor` (e.g. leading
+                            # TTS silence), keep echo calibration armed and evaluate this chunk
+                            # normally against `effective_threshold` so barge-in still works.
+
+                        if rms >= effective_threshold:
                             consecutive_loud += 1
                             trigger_chunks.append(raw_chunk)
                             if consecutive_loud >= required_consecutive:
@@ -488,7 +573,9 @@ class AudioDeviceManager:
                             break
 
                         end = min(offset + out_chunk_frames, total_frames)
-                        out_stream.write(audio_arr[offset:end])
+                        out_chunk = audio_arr[offset:end]
+                        recent_out_rms.append(_rms_int16(out_chunk))
+                        out_stream.write(out_chunk)
                         offset = end
 
                         if stop_event.is_set():

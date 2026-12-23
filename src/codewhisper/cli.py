@@ -499,7 +499,12 @@ def _cmd_install_claude(args: argparse.Namespace) -> int:
     hook_cmd, hook_prefix_args = _resolve_script_command("codewhisper-hook", "codewhisper.hooks.runner")
 
     def _quote_cmd(exe: str, extra: list[str]) -> str:
-        parts = [f'"{exe}"' if " " in exe else exe] + extra
+        # Normalize to forward slashes so hook commands work cleanly in both
+        # Git Bash (/usr/bin/bash -c) and Windows cmd.exe /c without backslash stripping.
+        # Double-quote whenever spaces or shell metacharacters are present (e.g. Program Files (x86)).
+        exe_norm = exe.replace("\\", "/")
+        needs_quote = any(ch in exe_norm for ch in (" ", "&", "(", ")", "^", ";", "$", "'"))
+        parts = [f'"{exe_norm}"' if needs_quote else exe_norm] + extra
         return " ".join(parts)
 
     stop_hook_cmd = _quote_cmd(hook_cmd, [*hook_prefix_args, "stop"])

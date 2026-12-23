@@ -141,11 +141,13 @@ Additional multi-window safeguards:
 - Disambiguates multiple tabs sharing the same folder via `Folder#1` / `Folder#2` labels, per-bridge `session_id`, and companion/overlay Pin control.
 - **Unified 3-minute pause-on-interrupt (`hub.default_park_lease_sec: 180.0`):** Switching tabs/windows, losing VS Code focus, covering the Claude panel, or toggling manual pause (`🎙` / `Ctrl+Alt+V`) all park cleanly for up to 180 seconds (backed by `MCP_TOOL_TIMEOUT=300000`) and resume automatically when you return. Once the lease expires, `voice_converse` returns a non-error `{"status": "parked_timeout"}` (or `{"status": "muted"}` when manually paused) cleanly before Claude Code's MCP timeout fires.
 
-### Headphone Full-Duplex Voice Barge-In / 耳机全双工语音打断
+### Adaptive Echo-Aware Voice Barge-In / 自适应回声感知语音打断
 
-- Enabled by default (`audio.barge_in_enabled: true`) in `~/.codewhisper/config.json` with `barge_in_energy_threshold: 0.025`, `barge_in_consecutive_chunks: 3`, and `barge_in_grace_ms: 250`.
-- While TTS is playing with `expect_reply=True`, speaking into your microphone interrupts playback immediately and preserves the leading speech audio into STT capture so your interruption is transcribed intact.
-- **Using open speakers instead of headphones?** Set `"barge_in_enabled": false` under `audio` in `~/.codewhisper/config.json` to avoid speaker-to-mic acoustic echo self-triggering.
+- Enabled by default in adaptive mode (`audio.barge_in_mode: "auto"`, with `audio.barge_in_enabled: true`) in `~/.codewhisper/config.json`, alongside `barge_in_energy_threshold: 0.025`, `barge_in_consecutive_chunks: 3`, `barge_in_grace_ms: 250`, `barge_in_echo_ratio_threshold: 0.22`, and `barge_in_echo_calib_chunks: 3`.
+- On every TTS utterance with `expect_reply=True`, `"auto"` compares live playback output RMS against microphone input RMS during startup calibration:
+  - **Headphones or hardware AEC:** Keeps full-duplex voice barge-in active — speaking cuts playback immediately and preserves the leading speech pre-roll into STT capture.
+  - **Open speakers (acoustic echo detected):** Automatically suppresses voice barge-in for that utterance and closes the input stream early so speaker playback never self-interrupts — zero config edits needed when switching between headphones and speakers.
+- **Explicit overrides:** Set `"barge_in_mode": "always"` to force fixed-threshold barge-in unconditionally, or `"barge_in_mode": "off"` (or `"barge_in_enabled": false`) to disable voice barge-in completely.
 
 ### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`) / 极简 VS Code 伴侣插件
 
