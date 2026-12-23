@@ -267,7 +267,7 @@ class AzureSpeechProvider(SpeechProvider):
         self._stt_timeout_sec = max(0.05, float(stt_timeout_sec))
         self._ready = False
         self._http_client: httpx.AsyncClient | None = None
-        self._unstyled_voices: set[tuple[str, str]] = set()
+        self._unstyled_voices: set[tuple[str, str, str]] = set()
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
@@ -303,24 +303,34 @@ class AzureSpeechProvider(SpeechProvider):
         cls,
         text: str,
         voice: str,
+        *,
         style: str = "",
+        role: str = "",
         rate: str = "",
     ) -> str:
-        """Build XML-safe SSML for Azure Neural TTS with optional style and prosody rate."""
-        lang = xml_escape(cls._derive_voice_lang(voice), {'"': "&quot;", "'": "&apos;"})
+        """Build XML-safe SSML for Azure Neural TTS with optional style, role, and prosody rate."""
+        attr_entities = {'"': "&quot;", "'": "&apos;"}
+        lang = xml_escape(cls._derive_voice_lang(voice), attr_entities)
         escaped_text = xml_escape(text or "")
-        escaped_voice = xml_escape(voice or "", {'"': "&quot;", "'": "&apos;"})
+        escaped_voice = xml_escape(voice or "", attr_entities)
         clean_rate = (rate or "").strip()
         clean_style = (style or "").strip()
+        clean_role = (role or "").strip()
 
         inner = escaped_text
         if clean_rate and clean_rate not in ("+0%", "0%", "-0%", "0", "default"):
-            escaped_rate = xml_escape(clean_rate, {'"': "&quot;", "'": "&apos;"})
+            escaped_rate = xml_escape(clean_rate, attr_entities)
             inner = f'<prosody rate="{escaped_rate}">{inner}</prosody>'
 
+        express_attrs: list[str] = []
         if clean_style:
-            escaped_style = xml_escape(clean_style, {'"': "&quot;", "'": "&apos;"})
-            inner = f'<mstts:express-as style="{escaped_style}">{inner}</mstts:express-as>'
+            escaped_style = xml_escape(clean_style, attr_entities)
+            express_attrs.append(f'style="{escaped_style}"')
+        if clean_role:
+            escaped_role = xml_escape(clean_role, attr_entities)
+            express_attrs.append(f'role="{escaped_role}"')
+        if express_attrs:
+            inner = f'<mstts:express-as {" ".join(express_attrs)}>{inner}</mstts:express-as>'
 
         return (
             f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
@@ -337,9 +347,12 @@ class AzureSpeechProvider(SpeechProvider):
         """Fast persistent-HTTP REST TTS (`~0.45s` warm). Returns None to trigger SDK fallback."""
         url = f"https://{self._cfg.region}.tts.speech.microsoft.com/cognitiveservices/v1"
         client = self._get_http_client()
+        output_format = (self._cfg.tts_output_format or "riff-24khz-16bit-mono-pcm").strip()
         style = (self._cfg.voice_style or "").strip()
+        role = (self._cfg.voice_role or "").strip()
         rate = (self._cfg.speech_rate or "").strip()
-        use_style = bool(style) and ((voice, style) not in self._unstyled_voices)
+        express_key = (voice, style, role)
+        use_express = bool(style or role) and (express_key not in self._unstyled_voices)
 
         for auth_attempt in range(2):
             auth_token, sub_key = await self._resolver.get_auth_material(
@@ -347,7 +360,7 @@ class AzureSpeechProvider(SpeechProvider):
             )
             headers: dict[str, str] = {
                 "Content-Type": "application/ssml+xml",
-                "X-Microsoft-OutputFormat": "riff-16khz-16bit-mono-pcm",
+                "X-Microsoft-OutputFormat": output_format,
                 "User-Agent": "CodeWhisper",
             }
             if auth_token:
@@ -357,14 +370,15 @@ class AzureSpeechProvider(SpeechProvider):
             else:
                 return None
 
-            # Try styled SSML first; if Azure rejects the style with HTTP 400, remember (voice, style) and retry plain once.
-            style_attempts = [True, False] if use_style else [False]
+            # Try styled/role SSML first; if Azure rejects with HTTP 400, remember (voice, style, role) and retry plain once.
+            express_attempts = [True, False] if use_express else [False]
             refreshed_auth = False
-            for with_style in style_attempts:
+            for with_express in express_attempts:
                 ssml = self._build_tts_ssml(
                     text,
                     voice,
-                    style=(style if with_style else ""),
+                    style=(style if with_express else ""),
+                    role=(role if with_express else ""),
                     rate=rate,
                 )
                 try:
@@ -411,14 +425,15 @@ class AzureSpeechProvider(SpeechProvider):
                     )
                     return None
 
-                if resp.status_code == 400 and with_style:
+                if resp.status_code == 400 and with_express:
                     logger.info(
-                        "Azure REST TTS rejected style=%r for voice=%s (HTTP 400); caching (voice, style) as unstyled and retrying",
+                        "Azure REST TTS rejected style=%r role=%r for voice=%s (HTTP 400); caching (voice, style, role) as unstyled and retrying",
                         style,
+                        role,
                         voice,
                     )
-                    self._unstyled_voices.add((voice, style))
-                    use_style = False
+                    self._unstyled_voices.add(express_key)
+                    use_express = False
                     continue
 
                 logger.warning(
@@ -585,14 +600,48 @@ class AzureSpeechProvider(SpeechProvider):
 
         speech_config = self._build_speech_config(auth_token, subscription_key)
         speech_config.speech_synthesis_voice_name = voice
-        speech_config.set_speech_synthesis_output_format(
-            speechsdk.SpeechSynthesisOutputFormat.Riff16Khz16BitMonoPcm
+        fmt_str = (self._cfg.tts_output_format or "riff-24khz-16bit-mono-pcm").strip().lower()
+        sdk_format = (
+            speechsdk.SpeechSynthesisOutputFormat.Riff24Khz16BitMonoPcm
+            if "24khz" in fmt_str
+            else speechsdk.SpeechSynthesisOutputFormat.Riff16Khz16BitMonoPcm
         )
+        speech_config.set_speech_synthesis_output_format(sdk_format)
         # audio_config=None guarantees pure in-memory synthesis (never opens default speaker).
         synthesizer: Any = None
         try:
             synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
-            result = synthesizer.speak_text_async(text).get()
+            style = (self._cfg.voice_style or "").strip()
+            role = (self._cfg.voice_role or "").strip()
+            rate = (self._cfg.speech_rate or "").strip()
+            express_key = (voice, style, role)
+            use_express = bool(style or role) and (express_key not in self._unstyled_voices)
+            has_rate = bool(rate and rate not in ("+0%", "0%", "-0%", "0", "default"))
+
+            if use_express or has_rate:
+                ssml = self._build_tts_ssml(
+                    text,
+                    voice,
+                    style=(style if use_express else ""),
+                    role=(role if use_express else ""),
+                    rate=rate,
+                )
+                result = synthesizer.speak_ssml_async(ssml).get()
+                if (
+                    result.reason == speechsdk.ResultReason.Canceled
+                    and use_express
+                    and not _is_quota_or_throttle(
+                        f"{result.cancellation_details.error_code} {result.cancellation_details.error_details}"
+                    )
+                ):
+                    self._unstyled_voices.add(express_key)
+                    if has_rate:
+                        plain_ssml = self._build_tts_ssml(text, voice, style="", role="", rate=rate)
+                        result = synthesizer.speak_ssml_async(plain_ssml).get()
+                    else:
+                        result = synthesizer.speak_text_async(text).get()
+            else:
+                result = synthesizer.speak_text_async(text).get()
 
             if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
                 audio_data = bytes(result.audio_data or b"")
@@ -613,7 +662,7 @@ class AzureSpeechProvider(SpeechProvider):
                 del synthesizer
 
     async def synthesize_wav(self, text: str, voice: str | None = None) -> bytes:
-        """Synthesize text into 16 kHz / 16-bit / mono PCM WAV bytes via Azure Neural TTS.
+        """Synthesize text into PCM WAV bytes (default 24 kHz / 16-bit / mono) via Azure Neural TTS.
 
         Prefers persistent HTTP keep-alive REST TTS (`use_fast_rest=True`) and falls back
         transparently to the Azure Speech SDK on any REST error.

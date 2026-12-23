@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TB
     subgraph VSC["VS Code (单个或多个窗口 / 多 Claude Tab)"]
-        EXT["VS Code 伴侣扩展<br/>jianqiaojia.codewhisper-voice<br/>- 右上角 1 个动态 🎙 按钮 + Alt+Q<br/>- 活跃态右下角 Status Bar<br/>- 监听 windowFocused / tabGroups 可见性"]
+        EXT["VS Code 伴侣扩展<br/>jianqiaojia.codewhisper-voice (v0.2.3)<br/>- 右上角 1 个动态 🎙 按钮 + Alt+Q 启动/打断 + Alt+W 切音色<br/>- 活跃态右下角 Status Bar<br/>- 监听 windowFocused / tabGroups 可见性"]
         TAB1["Claude Code Tab A<br/>(claude.exe)"]
         TAB2["Claude Code Tab B<br/>(claude.exe)"]
         MCP1["codewhisper-mcp.exe A<br/>(stdio MCP Bridge)<br/>启动即后台静默注册 Standby<br/>持有本地命名管道凭据"]
@@ -23,17 +23,17 @@ flowchart TB
 
     subgraph HUB["CodeWhisper Voice Hub (本机单实例 127.0.0.1:8765)"]
         AUTH["安全中间件<br/>- 仅监听 127.0.0.1, 无 CORS<br/>- 校验 Host + 拒绝 Origin<br/>- 每用户 32B Bearer Token"]
-        SM["多窗口状态机 & 焦点仲裁器<br/>- Follow-Focus (伴侣上报 + Win32 兜底)<br/>- 180s 统一暂停挂起 / 自动续播<br/>- 多 Tab 精确绑定 (tab_label)<br/>- 命名管道直启 (/control/start-voice)<br/>- 播报中即时打断 (/control/interrupt -> LISTENING)"]
+        SM["多窗口状态机 & 焦点仲裁器<br/>- Follow-Focus (伴侣上报 + Win32 兜底)<br/>- 180s 统一暂停挂起 / 自动续播<br/>- 多 Tab 精确绑定 (tab_label)<br/>- 命名管道直启 (/control/start-voice)<br/>- 播报中即时打断 (/control/interrupt -> LISTENING)<br/>- 音色预设热切换 (/control/voice)"]
         SUM["口语摘要器 (SpokenSummarizer)<br/>- 调本地 Agent Maestro 快速模型<br/>- 过滤代码/路径/Markdown 仅读 2-4 句"]
-        AUDIO["PCM 自控音频引擎 (sounddevice 16kHz)<br/>- 30ms 分块播放 (<50ms 瞬时中断)<br/>- 常驻热回调麦克风 (persistent_mic, 45s 空闲自动释放)<br/>- auto 实时回声自适应 (耳机/外放免切配置)<br/>- RDP Remote Audio 断线自动重建 PortAudio"]
+        AUDIO["PCM 自控音频引擎 (24kHz TTS / 16kHz VAD)<br/>- 30ms 分块播放 (<50ms 瞬时中断)<br/>- 常驻热回调麦克风 (persistent_mic, 45s 空闲自动释放)<br/>- auto 实时回声自适应 (耳机/外放免切配置)<br/>- RDP Remote Audio 断线自动重建 PortAudio"]
     end
 
     subgraph SPEECH["语音引擎层"]
-        AZ["Azure AI Speech F0 (零费用层)<br/>- 持久 Keep-Alive REST TTS (默认甜美女声 zh-CN-XiaoxiaoMultilingualNeural, cheerful)<br/>- Fast Transcription REST STT 中英自动识别 (SDK 自动兜底)<br/>- Coach 模式英语发音评测 (SDK Pronunciation Assessment)<br/>- STS 10分钟令牌内存缓存 + 单并发信号量"]
+        AZ["Azure AI Speech F0 (零费用层)<br/>- 持久 Keep-Alive 24kHz REST TTS (DragonHD V3: Ava / 晓辰 / Meera, Alt+W 热切换)<br/>- Fast Transcription REST STT 中英自动识别 (SDK 自动兜底)<br/>- Coach 模式英语发音评测 (SDK Pronunciation Assessment)<br/>- STS 10分钟令牌内存缓存 + 单并发信号量"]
         FB["LocalFallbackProvider<br/>- Windows SAPI5 / pyttsx3 本地播报<br/>- 仅在 Azure 不可用或异常时自动降级"]
     end
 
-    EXT -->|POST /control/vscode-focus<br/>POST /control/start-voice<br/>POST /control/interrupt<br/>POST /control/mute / GET /status| AUTH
+    EXT -->|POST /control/vscode-focus<br/>POST /control/start-voice<br/>POST /control/interrupt<br/>POST /control/voice<br/>POST /control/mute / GET /status| AUTH
     MCP1 & MCP2 -->|localhost HTTP + Bearer| AUTH
     HOOK -->|localhost HTTP + Bearer| AUTH
     AUTH --> SM
@@ -72,7 +72,7 @@ sequenceDiagram
     end
 
     CLAUDE->>HUB: MCP 工具调用 voice_converse(say, expect_reply=True)
-    HUB->>AZ: REST Neural TTS (zh-CN-XiaoxiaoMultilingualNeural, cheerful) 合成 16kHz PCM WAV
+    HUB->>AZ: REST Neural TTS (默认 en-US-Ava:DragonHDV3Neural, 支持 Alt+W 热切) 合成 24kHz PCM WAV
     AZ-->>HUB: WAV 音频
     HUB->>User: 30ms 分块播报 + 常驻热麦克风实时回声自适应检测 (auto)
 

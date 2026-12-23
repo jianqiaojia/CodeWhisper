@@ -68,6 +68,17 @@ class StartVoiceRequest(BaseModel):
 
 class InterruptControlRequest(BaseModel):
     target: str | None = None
+    workspace_name: str | None = None
+
+
+class VoiceSwitchControlRequest(BaseModel):
+    cycle: bool = False
+    preset_id: str | None = None
+    voice: str | None = None
+    style: str | None = None
+    role: str | None = None
+    rate: str | None = None
+    persist: bool = True
 
 
 class SessionInfo(BaseModel):
@@ -96,7 +107,7 @@ class ConverseRequest(BaseModel):
     expect_reply: bool = True
     language: str = "auto"  # auto | en-US | zh-CN
     coach_mode: bool = False
-    max_wait_sec: float = Field(default=180.0, ge=5.0, le=210.0)
+    max_wait_sec: float | None = Field(default=None, ge=5.0, le=210.0)
     claude_session_id: str | None = None
     # Optional test-only audio override (base64 WAV bytes) for deterministic tests
     test_audio_wav_b64: str | None = None
@@ -181,5 +192,7 @@ class HubStatusResponse(BaseModel):
     foreground_workspace: str = ""
     azure_ready: bool = False
     azure_region: str = ""
+    current_voice: str = ""
+    current_voice_label: str = ""
     sessions: list[SessionInfo] = Field(default_factory=list)
     queue_depth: int = 0

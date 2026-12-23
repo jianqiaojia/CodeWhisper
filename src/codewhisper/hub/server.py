@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from codewhisper import __version__
 from codewhisper.config import (
     CodeWhisperConfig,
+    get_config_path,
     get_hub_info_path,
     load_config,
     write_hub_info,
@@ -43,6 +44,7 @@ from codewhisper.models import (
     SpeakRequest,
     StartVoiceRequest,
     StopHookRequest,
+    VoiceSwitchControlRequest,
     VSCodeFocusRequest,
 )
 
@@ -284,7 +286,18 @@ def create_app(
 
     @app.post("/control/interrupt")
     async def control_interrupt(req: InterruptControlRequest | None = None) -> dict[str, Any]:
-        return engine.interrupt_speaking(req.target if req is not None else None)
+        target = None
+        if req is not None:
+            target = req.target if (req.target and req.target.strip()) else req.workspace_name
+        return engine.interrupt_speaking(target)
+
+    @app.post("/control/voice")
+    async def control_voice(req: VoiceSwitchControlRequest | None = None) -> dict[str, Any]:
+        effective = req if req is not None else VoiceSwitchControlRequest(cycle=True)
+        try:
+            return engine.set_or_cycle_voice(effective)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/control/focus")
     async def control_focus(req: FocusControlRequest) -> dict[str, Any]:
@@ -413,7 +426,7 @@ def main(
     my_pid = os.getpid()
     try:
         bearer_token = write_hub_token()
-        engine = VoiceHubEngine(config, port=port)
+        engine = VoiceHubEngine(config, port=port, config_path=get_config_path())
         watcher = FocusWatcher(
             engine.on_focus_event,
             poll_ms=config.hub.focus_poll_ms,

@@ -975,3 +975,97 @@ test("HubClient.postInterrupt posts exact wire payload to /control/interrupt and
   assert.deepEqual(seenRequests[1].body, {});
 });
 
+test("HubClient.postVoiceControl posts exact wire payload to /control/voice and parses response", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codewhisper-voice-ctrl-test-"));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const seenRequests = [];
+  let responseBody = {
+    ok: true,
+    preset_id: "xiaochen",
+    label: "晓辰 (中文 HD V3)",
+    voice: "zh-CN-Xiaochen:DragonHDV3Neural",
+    style: "",
+    role: "",
+    rate: "+5%",
+    persisted: true,
+  };
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      seenRequests.push({
+        method: req.method,
+        url: req.url,
+        host: req.headers.host,
+        origin: req.headers.origin,
+        authorization: req.headers.authorization,
+        contentType: req.headers["content-type"],
+        body: bodyStr ? JSON.parse(bodyStr) : null,
+      });
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(responseBody));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const port = server.address().port;
+  fs.writeFileSync(path.join(tmpDir, "hub.json"), JSON.stringify({ port }), "utf8");
+  fs.writeFileSync(path.join(tmpDir, "hub.token"), "voice-ctrl-secret\n", "utf8");
+
+  const client = new HubClient({ dataDir: tmpDir, timeoutMs: 1000 });
+
+  // 1. Cycle preset with persist: true (exact Alt+W payload)
+  const cycleRes = await client.postVoiceControl({ cycle: true, persist: true });
+  assert.equal(cycleRes.ok, true);
+  assert.equal(cycleRes.statusCode, 200);
+  assert.deepEqual(cycleRes.data, responseBody);
+
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].method, "POST");
+  assert.equal(seenRequests[0].url, "/control/voice");
+  assert.equal(seenRequests[0].host, `127.0.0.1:${port}`);
+  assert.equal(seenRequests[0].origin, undefined);
+  assert.equal(seenRequests[0].authorization, "Bearer voice-ctrl-secret");
+  assert.equal(seenRequests[0].contentType, "application/json");
+  assert.deepEqual(seenRequests[0].body, { cycle: true, persist: true });
+
+  // 2. Explicit voice + style + role switch
+  responseBody = {
+    ok: true,
+    preset_id: null,
+    label: "zh-CN-XiaomoNeural",
+    voice: "zh-CN-XiaomoNeural",
+    style: "cheerful",
+    role: "Girl",
+    rate: "+5%",
+    persisted: true,
+  };
+  const explicitPayload = {
+    cycle: false,
+    voice: "zh-CN-XiaomoNeural",
+    style: "cheerful",
+    role: "Girl",
+    persist: true,
+  };
+  const explicitRes = await client.postVoiceControl(explicitPayload);
+  assert.equal(explicitRes.ok, true);
+  assert.equal(explicitRes.statusCode, 200);
+  assert.deepEqual(explicitRes.data, responseBody);
+  assert.equal(seenRequests.length, 2);
+  assert.deepEqual(seenRequests[1].body, explicitPayload);
+
+  // 3. Omitting payload defaults to `{}`
+  const emptyRes = await client.postVoiceControl();
+  assert.equal(emptyRes.ok, true);
+  assert.equal(seenRequests.length, 3);
+  assert.deepEqual(seenRequests[2].body, {});
+});
+

@@ -22,7 +22,13 @@ from typing import Any
 from pydantic import BaseModel
 
 from codewhisper import __version__
-from codewhisper.config import CodeWhisperConfig, evaluate_workspace_compliance
+from codewhisper.config import (
+    DEFAULT_VOICE_PRESETS,
+    CodeWhisperConfig,
+    VoicePreset,
+    evaluate_workspace_compliance,
+    persist_voice_settings,
+)
 from codewhisper.hub.summarizer import SpokenSummarizer, sanitize_for_speech
 from codewhisper.models import (
     ComplianceDecision,
@@ -39,6 +45,7 @@ from codewhisper.models import (
     SpeechProviderKind,
     StartVoiceRequest,
     StopHookRequest,
+    VoiceSwitchControlRequest,
     VSCodeFocusRequest,
 )
 from codewhisper.speech.audio_io import AudioDeviceManager, generate_chime_wav
@@ -267,9 +274,11 @@ class VoiceHubEngine:
         summarizer: SpokenSummarizer | None = None,
         port: int | None = None,
         on_state_change: Callable[[], None] | None = None,
+        config_path: Path | None = None,
     ) -> None:
         self.config = config
         self.port = port if port is not None else config.hub.port
+        self._config_path = config_path
         self._azure_provider: SpeechProvider = azure_provider or AzureSpeechProvider(config.azure)
         self._fallback_provider: SpeechProvider = fallback_provider or LocalFallbackProvider()
         self._audio: Any = audio_manager or AudioDeviceManager()
@@ -281,6 +290,7 @@ class VoiceHubEngine:
         self._runtimes: dict[str, _SessionRuntime] = {}
         self._workspace_counters: dict[str, int] = {}
         self._voice_cursor: int = 0
+        self._voice_override: str | None = None
 
         self.muted: bool = False
         self.follow_focus: bool = config.hub.follow_focus
@@ -427,6 +437,8 @@ class VoiceHubEngine:
     # ------------------------------------------------------------------
 
     def _assign_voice(self, exclude_session_id: str | None = None) -> str:
+        if self._voice_override:
+            return self._voice_override
         pool = self.config.hub.voice_pool or [self.config.azure.default_voice]
         used = {
             s.voice_name
@@ -1283,7 +1295,27 @@ class VoiceHubEngine:
         """
         sess: SessionInfo | None = None
         if target and target.strip():
-            sess = self._find_session_by_identifier(target.strip())
+            query = target.strip()
+            # Prefer a SPEAKING session matching this target (critical when multiple tabs share one workspace_name)
+            q_lower = query.lower()
+            if query in self.sessions:
+                sess = self.sessions[query]
+            else:
+                speaking_matches = [
+                    s
+                    for s in self.sessions.values()
+                    if s.enrolled_voice
+                    and s.state == SessionState.SPEAKING
+                    and (
+                        s.label.lower() == q_lower
+                        or s.workspace_name.lower() == q_lower
+                        or s.tab_label.strip().lower() == q_lower
+                    )
+                ]
+                if speaking_matches:
+                    sess = speaking_matches[0]
+                else:
+                    sess = self._find_session_by_identifier(query)
         else:
             if self.active_session_id:
                 candidate = self.sessions.get(self.active_session_id)
@@ -1349,6 +1381,187 @@ class VoiceHubEngine:
                 self._wake_session(self.active_session_id)
         self._notify_change()
         return self.follow_focus
+
+    # ------------------------------------------------------------------
+    # Live Voice Preset Cycling & Hot-Switching (`/control/voice`)
+    # ------------------------------------------------------------------
+
+    def _effective_voice_presets(self) -> list[VoicePreset]:
+        presets = list(self.config.azure.voice_presets or [])
+        if not presets:
+            presets = [VoicePreset(**p) for p in DEFAULT_VOICE_PRESETS]
+        return presets
+
+    def _match_voice_preset(
+        self,
+        voice: str,
+        style: str = "",
+        role: str = "",
+    ) -> VoicePreset | None:
+        presets = self._effective_voice_presets()
+        v_low = (voice or "").strip().lower()
+        s_low = (style or "").strip().lower()
+        r_low = (role or "").strip().lower()
+        for preset in presets:
+            if (
+                preset.voice.strip().lower() == v_low
+                and preset.style.strip().lower() == s_low
+                and preset.role.strip().lower() == r_low
+            ):
+                return preset
+        for preset in presets:
+            if (
+                preset.voice.strip().lower() == v_low
+                and preset.style.strip().lower() == s_low
+            ):
+                return preset
+        for preset in presets:
+            if preset.voice.strip().lower() == v_low:
+                return preset
+        return None
+
+    def _resolve_current_voice_label(self) -> tuple[str, str]:
+        voice = (self.config.azure.default_voice or "").strip()
+        style = (self.config.azure.voice_style or "").strip()
+        role = (self.config.azure.voice_role or "").strip()
+        matched = self._match_voice_preset(voice, style, role)
+        if matched is not None:
+            return voice, matched.label
+        return voice, voice
+
+    @staticmethod
+    def _validate_voice_field(name: str, value: str, *, allow_empty: bool = False) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            if allow_empty:
+                return ""
+            raise ValueError(f"{name} must not be empty")
+        if _CONTROL_CHARS_RE.search(cleaned) or any(ch in cleaned for ch in "<>\"'&"):
+            raise ValueError(f"Invalid characters in {name}")
+        return cleaned
+
+    def set_or_cycle_voice(self, req: VoiceSwitchControlRequest) -> dict[str, Any]:
+        """Hot-switch active Azure TTS voice/style/role/rate or cycle configured voice presets."""
+        presets = self._effective_voice_presets()
+        cur_voice = (self.config.azure.default_voice or "").strip()
+        cur_style = (self.config.azure.voice_style or "").strip()
+        cur_role = (self.config.azure.voice_role or "").strip()
+        cur_rate = (self.config.azure.speech_rate or "+5%").strip()
+
+        chosen_preset: VoicePreset | None = None
+        new_voice = cur_voice
+        new_style = cur_style
+        new_role = cur_role
+        new_rate = cur_rate
+
+        is_cycle = bool(req.cycle) or (req.preset_id is None and req.voice is None)
+        if is_cycle:
+            cur_idx = -1
+            for idx, p in enumerate(presets):
+                if (
+                    p.voice.strip().lower() == cur_voice.lower()
+                    and p.style.strip().lower() == cur_style.lower()
+                    and p.role.strip().lower() == cur_role.lower()
+                ):
+                    cur_idx = idx
+                    break
+            if cur_idx < 0:
+                for idx, p in enumerate(presets):
+                    if (
+                        p.voice.strip().lower() == cur_voice.lower()
+                        and p.style.strip().lower() == cur_style.lower()
+                    ):
+                        cur_idx = idx
+                        break
+            if cur_idx < 0:
+                for idx, p in enumerate(presets):
+                    if p.voice.strip().lower() == cur_voice.lower():
+                        cur_idx = idx
+                        break
+            chosen_preset = presets[(cur_idx + 1) % len(presets)]
+            new_voice = chosen_preset.voice.strip()
+            new_style = chosen_preset.style.strip()
+            new_role = chosen_preset.role.strip()
+            new_rate = (chosen_preset.rate or "+5%").strip()
+        elif req.preset_id is not None:
+            query = req.preset_id.strip().lower()
+            if not query:
+                raise ValueError("preset_id must not be empty")
+            for p in presets:
+                if p.id.strip().lower() == query:
+                    chosen_preset = p
+                    break
+            if chosen_preset is None:
+                for p in presets:
+                    if p.label.strip().lower() == query:
+                        chosen_preset = p
+                        break
+            if chosen_preset is None:
+                available = ", ".join(p.id for p in presets)
+                raise ValueError(f"Unknown voice preset: {req.preset_id!r} (available: {available})")
+            new_voice = chosen_preset.voice.strip()
+            new_style = chosen_preset.style.strip()
+            new_role = chosen_preset.role.strip()
+            new_rate = (chosen_preset.rate or "+5%").strip()
+            if req.style is not None:
+                new_style = self._validate_voice_field("style", req.style, allow_empty=True)
+            if req.role is not None:
+                new_role = self._validate_voice_field("role", req.role, allow_empty=True)
+            if req.rate is not None:
+                new_rate = self._validate_voice_field("rate", req.rate, allow_empty=True)
+        else:
+            assert req.voice is not None
+            new_voice = self._validate_voice_field("voice", req.voice, allow_empty=False)
+            same_voice = new_voice.lower() == cur_voice.lower()
+            if req.style is not None:
+                new_style = self._validate_voice_field("style", req.style, allow_empty=True)
+            elif not same_voice:
+                new_style = ""
+            if req.role is not None:
+                new_role = self._validate_voice_field("role", req.role, allow_empty=True)
+            elif not same_voice:
+                new_role = ""
+            if req.rate is not None:
+                new_rate = self._validate_voice_field("rate", req.rate, allow_empty=True)
+            chosen_preset = self._match_voice_preset(new_voice, new_style, new_role)
+
+        # Apply live in memory so the very next TTS sentence (including coach_mode and newly enrolled tabs)
+        # immediately uses the hot-switched voice/style/role/rate.
+        self._voice_override = new_voice
+        self.config.azure.default_voice = new_voice
+        self.config.azure.coach_voice = new_voice
+        self.config.azure.voice_style = new_style
+        self.config.azure.voice_role = new_role
+        self.config.azure.speech_rate = new_rate
+
+        # Update all registered sessions so active tabs switch voices immediately.
+        for sess in self.sessions.values():
+            sess.voice_name = new_voice
+
+        persisted = False
+        if req.persist and self._config_path is not None:
+            persisted = persist_voice_settings(
+                voice=new_voice,
+                style=new_style,
+                role=new_role,
+                rate=new_rate,
+                path=self._config_path,
+            )
+
+        preset_id = chosen_preset.id if chosen_preset is not None else ""
+        label = chosen_preset.label if chosen_preset is not None else new_voice
+
+        self._notify_change()
+        return {
+            "ok": True,
+            "preset_id": preset_id,
+            "label": label,
+            "voice": new_voice,
+            "style": new_style,
+            "role": new_role,
+            "rate": new_rate,
+            "persisted": persisted,
+        }
 
     # ------------------------------------------------------------------
     # Native Claude Messaging Pipe One-Click Start (`/control/start-voice`)
@@ -1810,7 +2023,11 @@ class VoiceHubEngine:
 
             pending_say = self._compose_spoken_text(req.say, req.grammar_tip)
             already_spoke = not bool(pending_say)
-            max_wait = float(req.max_wait_sec)
+            max_wait = (
+                float(req.max_wait_sec)
+                if req.max_wait_sec is not None
+                else float(self.config.hub.default_park_lease_sec)
+            )
             turn_start = time.monotonic()
             overall_deadline = turn_start + min(max_wait + 60.0, 240.0)
             pause_started: float | None = None
@@ -2820,6 +3037,7 @@ class VoiceHubEngine:
             w.overlay_suppressed for w in fresh_windows
         )
         paused = self.muted or self.paused_non_vscode or self.paused_hidden_claude
+        current_voice, current_voice_label = self._resolve_current_voice_label()
         return HubStatusResponse(
             version=__version__,
             pid=os.getpid(),
@@ -2837,6 +3055,8 @@ class VoiceHubEngine:
             foreground_workspace=self.foreground_workspace,
             azure_ready=self._azure_provider.is_ready(),
             azure_region=self.config.azure.region,
+            current_voice=current_voice,
+            current_voice_label=current_voice_label,
             sessions=[s.model_copy(deep=True) for s in self.sessions.values()],
             queue_depth=self._tts_queue.qsize(),
         )

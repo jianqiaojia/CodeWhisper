@@ -5,7 +5,7 @@
  *
  * UI footprint:
  * - Single dynamic mic/pause icon on Claude Code editor panel (`editor/title`)
- *   and sidebar (`view/title`) title bars, plus `Alt+Q`.
+ *   and sidebar (`view/title`) title bars, plus `Alt+Q` (toggle) and `Alt+W` (quick voice switch).
  * - Single active-only right Status Bar item (hidden whenever idle or Hub is offline).
  *
  * Focus & Follow-Focus:
@@ -100,6 +100,8 @@ class CompanionController {
 
     this.lastVoiceActive = null;
     this.lastVoicePaused = null;
+    this.voiceToastDisposable = null;
+    this.cycleChain = Promise.resolve();
 
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     this.statusBar.command = "codewhisper.toggleVoice";
@@ -115,6 +117,7 @@ class CompanionController {
       vscode.commands.registerCommand("codewhisper.toggleVoice", () => this.handleToggleVoice()),
       vscode.commands.registerCommand("codewhisper.pauseVoice", () => this.handleToggleVoice()),
       vscode.commands.registerCommand("codewhisper.resumeVoice", () => this.handleToggleVoice()),
+      vscode.commands.registerCommand("codewhisper.cycleVoice", () => this.handleCycleVoice()),
       vscode.window.onDidChangeWindowState(() => this.scheduleFocusPush()),
       vscode.window.tabGroups.onDidChangeTabs(() => this.scheduleFocusPush()),
       vscode.window.tabGroups.onDidChangeTabGroups(() => this.scheduleFocusPush()),
@@ -145,6 +148,14 @@ class CompanionController {
     if (this.startRefreshTimer) {
       clearTimeout(this.startRefreshTimer);
       this.startRefreshTimer = null;
+    }
+    if (this.voiceToastDisposable) {
+      try {
+        this.voiceToastDisposable.dispose();
+      } catch (_err) {
+        // Ignore toast disposal errors during shutdown.
+      }
+      this.voiceToastDisposable = null;
     }
     for (const item of this.disposables) {
       try {
@@ -368,6 +379,60 @@ class CompanionController {
     }
 
     await this._startVoice(workspace, snapshot);
+  }
+
+  _showVoiceToast(message, durationMs = 3500) {
+    if (this.voiceToastDisposable) {
+      try {
+        this.voiceToastDisposable.dispose();
+      } catch (_err) {
+        // Ignore toast disposal errors.
+      }
+      this.voiceToastDisposable = null;
+    }
+    if (!this.disposed) {
+      this.voiceToastDisposable = vscode.window.setStatusBarMessage(message, durationMs);
+    }
+  }
+
+  handleCycleVoice() {
+    if (this.disposed) {
+      return Promise.resolve();
+    }
+    const run = async () => {
+      if (this.disposed) {
+        return;
+      }
+      const res = await this.client.postVoiceControl({ cycle: true, persist: true });
+      if (this.disposed) {
+        return;
+      }
+      if (res && res.ok && res.data && res.data.ok !== false) {
+        const label =
+          (typeof res.data.label === "string" && res.data.label.trim()) ||
+          (typeof res.data.voice === "string" && res.data.voice.trim()) ||
+          "Updated";
+        this._showVoiceToast(`$(account) Voice: ${label}`, 3500);
+        await this.refreshStatus();
+        return;
+      }
+
+      if (res && res.statusCode === 0) {
+        this._showVoiceToast(
+          "$(account) CodeWhisper Hub offline — start voice (Alt+Q) or run codewhisper start-hub",
+          3500
+        );
+        return;
+      }
+
+      const detail =
+        res && res.data && typeof res.data.detail === "string" && res.data.detail.trim()
+          ? res.data.detail.trim()
+          : (res && res.error) || (res && res.statusCode ? `HTTP ${res.statusCode}` : "unavailable");
+      this._showVoiceToast(`$(account) Voice switch failed (${detail})`, 3500);
+    };
+    this.cycleChain = this.cycleChain.then(run, run);
+    return this.cycleChain;
   }
 
   async _startVoice(workspace, snapshot) {

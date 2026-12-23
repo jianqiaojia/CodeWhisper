@@ -228,6 +228,10 @@ class HubClient {
   async postFocus(target) {
     return this.request("POST", "/control/focus", { target: String(target) });
   }
+
+  async postVoiceControl(payload) {
+    return this.request("POST", "/control/voice", payload || {});
+  }
 }
 
 module.exports = {

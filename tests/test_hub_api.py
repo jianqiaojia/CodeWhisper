@@ -870,3 +870,253 @@ def test_control_interrupt_endpoint_auth_and_speaking_transition() -> None:
     assert converse_out["body"]["transcript"] == "ship it"
 
 
+def test_control_voice_endpoint_security_cycle_preset_custom_and_status_fields(
+    tmp_path: Any,
+) -> None:
+    import json
+    from pathlib import Path
+
+    token = "tok-voice-control-api"
+    cfg_file = Path(tmp_path) / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "azure": {
+                    "region": "eastus2",
+                    "default_voice": "en-US-Ava:DragonHDV3Neural",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client, engine, _flag = _make_client(token=token)
+    engine._config_path = cfg_file
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # 1. Requires Bearer auth and rejects Origin
+    assert client.post("/control/voice").status_code == 401
+    assert (
+        client.post(
+            "/control/voice",
+            headers={**auth, "Origin": "https://evil.example"},
+            json={"cycle": True},
+        ).status_code
+        == 403
+    )
+
+    # 2. Register a session and verify GET /status exposes current_voice + current_voice_label
+    assert (
+        client.post(
+            "/sessions/register",
+            headers=auth,
+            json={"session_id": "s-voice", "cwd": r"C:\Personal\CodeWhisper"},
+        ).status_code
+        == 200
+    )
+    st0 = client.get("/status", headers=auth).json()
+    assert st0["current_voice"] == "en-US-Ava:DragonHDV3Neural"
+    assert st0["current_voice_label"] == "Ava (美式 HD V3)"
+
+    # 3. POST /control/voice with empty body defaults to cycle=True (Ava -> Xiaochen)
+    r_cyc = client.post("/control/voice", headers=auth)
+    assert r_cyc.status_code == 200
+    assert r_cyc.json() == {
+        "ok": True,
+        "preset_id": "xiaochen",
+        "label": "晓辰 (中文 HD V3)",
+        "voice": "zh-CN-Xiaochen:DragonHDV3Neural",
+        "style": "",
+        "role": "",
+        "rate": "+5%",
+        "persisted": True,
+    }
+    assert engine.sessions["s-voice"].voice_name == "zh-CN-Xiaochen:DragonHDV3Neural"
+
+    # 4. Select explicit preset_id=meera
+    r_meera = client.post(
+        "/control/voice",
+        headers=auth,
+        json={"preset_id": "meera", "persist": True},
+    )
+    assert r_meera.status_code == 200
+    assert r_meera.json()["preset_id"] == "meera"
+    assert r_meera.json()["voice"] == "en-IN-Meera:DragonHDV3Neural"
+    assert r_meera.json()["persisted"] is True
+
+    st_meera = client.get("/status", headers=auth).json()
+    assert st_meera["current_voice"] == "en-IN-Meera:DragonHDV3Neural"
+    assert st_meera["current_voice_label"] == "Meera (印度英语 HD V3)"
+
+    # 5. Unknown preset_id or malformed voice -> HTTP 400
+    assert (
+        client.post(
+            "/control/voice",
+            headers=auth,
+            json={"preset_id": "unknown-preset"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/control/voice",
+            headers=auth,
+            json={"voice": "bad<voice>"},
+        ).status_code
+        == 400
+    )
+
+
+def test_cli_set_voice_persists_and_notifies_running_hub(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    import json
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from codewhisper import cli
+
+    data_dir = Path(tmp_path) / "cw_data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = data_dir / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "hub": {"port": 18765},
+                "azure": {
+                    "region": "eastus2",
+                    "account_name": "keep-account",
+                    "default_voice": "en-US-Ava:DragonHDV3Neural",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "hub.token").write_text("live-hub-token", encoding="utf-8")
+    (data_dir / "hub.json").write_text(json.dumps({"port": 18765}), encoding="utf-8")
+
+    monkeypatch.setenv("CODEWHISPER_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("CODEWHISPER_CONFIG", str(cfg_path))
+
+    posted: list[dict[str, Any]] = []
+
+    def _fake_get(url: str, **kwargs: Any) -> Any:
+        _ = kwargs
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"status": "ok"}
+        return resp
+
+    def _fake_post(url: str, *, headers: dict[str, str] | None = None, json: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        _ = kwargs
+        posted.append({"url": url, "headers": dict(headers or {}), "json": dict(json or {})})
+        return MagicMock(status_code=200, text="ok")
+
+    monkeypatch.setattr(cli.httpx, "get", _fake_get)
+    monkeypatch.setattr(cli.httpx, "post", _fake_post)
+
+    # 1. Preset selection (`meera`)
+    rc1 = cli.main(["set-voice", "meera"])
+    assert rc1 == 0
+    saved1 = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved1["azure"]["account_name"] == "keep-account"
+    assert saved1["azure"]["default_voice"] == "en-IN-Meera:DragonHDV3Neural"
+    assert saved1["azure"]["voice_style"] == ""
+    assert saved1["azure"]["voice_role"] == ""
+    assert saved1["azure"]["speech_rate"] == "+5%"
+    assert len(posted) == 1
+    assert posted[0]["url"] == "http://127.0.0.1:18765/control/voice"
+    assert posted[0]["headers"]["Authorization"] == "Bearer live-hub-token"
+    assert posted[0]["json"]["preset_id"] == "meera"
+    assert posted[0]["json"]["persist"] is False
+
+    # 2. Raw voice ShortName with style/role/rate overrides
+    rc2 = cli.main(
+        [
+            "set-voice",
+            "zh-CN-XiaomoNeural",
+            "--style",
+            "cheerful",
+            "--role",
+            "Girl",
+            "--rate",
+            "+3%",
+        ]
+    )
+    assert rc2 == 0
+    saved2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved2["azure"]["default_voice"] == "zh-CN-XiaomoNeural"
+    assert saved2["azure"]["voice_style"] == "cheerful"
+    assert saved2["azure"]["voice_role"] == "Girl"
+    assert saved2["azure"]["speech_rate"] == "+3%"
+    assert len(posted) == 2
+    assert posted[1]["json"]["preset_id"] is None
+    assert posted[1]["json"]["voice"] == "zh-CN-XiaomoNeural"
+    assert posted[1]["json"]["style"] == "cheerful"
+    assert posted[1]["json"]["role"] == "Girl"
+    assert posted[1]["json"]["rate"] == "+3%"
+
+    # 3. `--list` returns 0 without mutating config or posting
+    rc3 = cli.main(["set-voice", "--list"])
+    assert rc3 == 0
+    assert len(posted) == 2
+
+
+def test_cli_install_claude_installs_bundled_voice_skill_and_preserves_existing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    capsys: Any,
+) -> None:
+    from pathlib import Path
+
+    from codewhisper import cli
+
+    fake_home = Path(tmp_path) / "fresh_home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: fake_home))
+
+    # 1. Dry-run previews skill installation without creating ~/.claude/skills/voice
+    rc_dry = cli.main(["install-claude", "--dry-run"])
+    assert rc_dry == 0
+    skill_dst = fake_home / ".claude" / "skills" / "voice" / "SKILL.md"
+    assert not skill_dst.exists()
+
+    # 2. Fresh machine (even if empty ~/.claude/skills/voice dir already exists) installs bundled SKILL.md cleanly
+    skill_dst.parent.mkdir(parents=True, exist_ok=True)
+    rc_fresh = cli.main(["install-claude"])
+    assert rc_fresh == 0
+    assert skill_dst.is_file()
+    bundled_text = cli._bundled_voice_skill_path().read_text(encoding="utf-8")
+    assert skill_dst.read_text(encoding="utf-8") == bundled_text
+
+    # 3. Existing customized skill is preserved by default (no clobber!)
+    custom_text = "# My customized /voice skill\n"
+    skill_dst.write_text(custom_text, encoding="utf-8")
+    capsys.readouterr()
+    rc_preserve = cli.main(["install-claude"])
+    assert rc_preserve == 0
+    out_preserve = capsys.readouterr().out
+    assert "[SKIP] Existing skill preserved" in out_preserve
+    assert skill_dst.read_text(encoding="utf-8") == custom_text
+
+    # 4. Explicit --update-skill overwrites non-symlinked skill with backup
+    rc_update = cli.main(["install-claude", "--update-skill"])
+    assert rc_update == 0
+    assert skill_dst.read_text(encoding="utf-8") == bundled_text
+
+    # 5. Symlinked/junction skill directory is NEVER overwritten even with --update-skill
+    skill_dst.write_text(custom_text, encoding="utf-8")
+    monkeypatch.setattr(
+        cli,
+        "_is_link_or_reparse",
+        lambda p: p == skill_dst.parent,
+    )
+    capsys.readouterr()
+    rc_link = cli.main(["install-claude", "--update-skill"])
+    assert rc_link == 0
+    out_link = capsys.readouterr().out
+    assert "[SKIP] Existing skill preserved" in out_link
+    assert skill_dst.read_text(encoding="utf-8") == custom_text
+
+
+

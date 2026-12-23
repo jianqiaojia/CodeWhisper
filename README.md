@@ -1,8 +1,14 @@
 # CodeWhisper V2
 
-Single-Hub multi-window voice companion for VS Code Claude Code — combining Follow-Focus automatic window switching, 3-state lossless interruption, Azure AI Speech F0 (Neural TTS + bilingual STT + Pronunciation Assessment), English grammar coaching, spoken-summary dual-track output, and non-blocking Stop/Notification hooks.
+Single-Hub multi-window voice companion for VS Code Claude Code — combining Follow-Focus automatic window switching, 3-state lossless interruption, Azure AI Speech F0 (24kHz DragonHD V3 / MAI-Voice 2.1 Neural TTS + bilingual STT + Pronunciation Assessment), `Alt+W` instant voice preset switching, English grammar coaching, spoken-summary dual-track output, and non-blocking Stop/Notification hooks.
 
-专为多窗口 VS Code Claude Code 打造的单 Hub 语音协作伴侣：支持窗口焦点自动切换（Follow-Focus）、三态无损打断、Azure AI Speech F0（神经语音合成 / 中英双语识别 / 英语发音评测）、英语口语语法教练、精简口语播报双轨输出与零阻塞 Hook 兜底。
+专为多窗口 VS Code Claude Code 打造的单 Hub 语音协作伴侣：支持窗口焦点自动切换（Follow-Focus）、三态无损打断、Azure AI Speech F0（24kHz DragonHD V3 / MAI-Voice 2.1 高清神经语音合成 / 中英双语识别 / 英语发音评测）、`Alt+W` 一键热切音色、英语口语语法教练、精简口语播报双轨输出与零阻塞 Hook 兜底。
+
+### Documentation / 完整指南
+
+- **[Voice & Role Catalog (`docs/voices.md`)](docs/voices.md)** — Verified `eastus2` F0 24kHz voice directory (`en-US`, `zh-CN`, `en-IN` Indian English), DragonHD V3 / Omni / Flash / MAI-Voice 2.1, styles & `RolePlayList`, F0 vs S0 comparison, and all 4 switching methods (`Alt+W`, `set-voice`, `audition`, `config.json`).
+- **[Cross-Machine Setup & Migration Guide (`docs/setup-guide.md`)](docs/setup-guide.md)** — End-to-end installation on fresh Windows, Dev Box (RDP), or macOS, reusing an existing Azure Speech F0 resource, automatic MCP + Hooks + `/voice` Skill wiring, offline `.vsix` install, and troubleshooting.
+- **[Architecture & State Machine (`docs/architecture.md`)](docs/architecture.md)** — Full Mermaid diagrams covering system topology, one-click named-pipe startup sequence, 180s unified pause state machine, and `auto` echo-adaptive barge-in flow.
 
 ---
 
@@ -13,20 +19,20 @@ See [docs/architecture.md](docs/architecture.md) for the full set of Mermaid dia
 ```mermaid
 flowchart TB
     subgraph VSC["VS Code (Multi-Window / Multi-Tab)"]
-        EXT["Companion Extension<br/>jianqiaojia.codewhisper-voice<br/>Single 🎙 button + Alt+Q + Tab Visibility"]
+        EXT["Companion Extension<br/>jianqiaojia.codewhisper-voice (v0.2.3)<br/>Single 🎙 button + Alt+Q + Alt+W Voice Switch"]
         CLAUDE["Claude Code Tabs (claude.exe)<br/>+ codewhisper-mcp.exe (Standby Pipe)<br/>+ codewhisper-hook.exe (Stop/Notify)"]
     end
 
     subgraph HUB["CodeWhisper Voice Hub (127.0.0.1:8765, Single PID)"]
-        SM["State Machine & Follow-Focus Arbiter<br/>180s Unified Pause · Multi-Tab · Pipe Start"]
+        SM["State Machine & Follow-Focus Arbiter<br/>180s Unified Pause · Multi-Tab · Pipe Start · Voice Hot-Switch"]
         SUM["Spoken Summarizer<br/>(Local Agent Maestro)"]
-        AUDIO["PCM-Owned Audio I/O (16kHz)<br/>30ms Interrupt · Auto Echo Barge-In · RDP Recovery"]
+        AUDIO["PCM-Owned Audio I/O (24kHz TTS / 16kHz VAD)<br/>30ms Interrupt · Auto Echo Barge-In · RDP Recovery"]
     end
 
-    AZ["Azure AI Speech F0<br/>Neural TTS · Bilingual STT · Coach PA"]
+    AZ["Azure AI Speech F0<br/>24kHz DragonHD V3 TTS · Bilingual STT · Coach PA"]
     FB["LocalFallbackProvider<br/>Windows SAPI5 (Runtime Fallback Only)"]
 
-    EXT -->|POST /control/vscode-focus & /start-voice| SM
+    EXT -->|POST /control/vscode-focus, /start-voice & /voice| SM
     CLAUDE -->|MCP HTTP + Bearer| SM
     SM -.->|Named Pipe /voice Inject| CLAUDE
     SM --> SUM
@@ -54,7 +60,7 @@ Copy `config.example.json` to `~/.codewhisper/config.json` and fill in your Azur
 - At Hub startup, Azure keys are fetched asynchronously via your isolated `AZURE_CONFIG_DIR` (or `AZURE_SPEECH_KEY` env var), kept strictly in memory, and exchanged for short-lived 10-minute STS tokens refreshed every 8 minutes.
 - All workspaces use Azure Speech directly with no directory restrictions, automatically falling back to offline local SAPI5 (`pyttsx3`) TTS if Azure is unreachable or unconfigured.
 
-### 3. Wire into Claude Code (MCP + Hooks + Permissions)
+### 3. Wire into Claude Code (MCP + Hooks + Permissions + `/voice` Skill)
 
 Preview changes first, then apply (creates timestamped `.bak` backups automatically):
 
@@ -66,15 +72,18 @@ codewhisper install-claude
 This safely merges:
 - `~/.claude.json` -> `mcpServers.codewhisper` (`codewhisper-mcp` stdio bridge)
 - `~/.claude/settings.json` -> `MCP_TOOL_TIMEOUT=300000` (300s ceiling for the unified 180s pause lease), `mcp__codewhisper__*` permissions, and `Stop` / `Notification` hooks (`codewhisper-hook stop` / `codewhisper-hook notify`)
+- `~/.claude/skills/voice/SKILL.md` -> bundled `/voice` skill auto-installed for new machines
 
-### 4. Install the VS Code Companion Extension (offline `.vsix`)
+### 4. Install the VS Code Companion Extension (offline `.vsix` v0.2.3)
 
 Build and install the zero-dependency companion extension (`vscode-extension/` — no npm or `vsce` needed):
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.2.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.3.vsix --force
 ```
+
+For full fresh-machine installation (Windows, Dev Box RDP, macOS) and Azure Speech F0 reuse steps, see [docs/setup-guide.md](docs/setup-guide.md).
 
 ### 5. Verify your environment
 
@@ -131,16 +140,28 @@ Additional multi-window safeguards:
   - **Open speakers (acoustic echo detected):** Automatically suppresses voice barge-in for that utterance and closes the input stream early so speaker playback never self-interrupts — zero config edits needed when switching between headphones and speakers.
 - **Explicit overrides:** Set `"barge_in_mode": "always"` to force fixed-threshold barge-in unconditionally, or `"barge_in_mode": "off"` (or `"barge_in_enabled": false`) to disable voice barge-in completely.
 
-### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`) / 极简 VS Code 伴侣插件
+### 24kHz HD V3 Voices & `Alt+W` Instant Preset Switching / 24kHz 高清音色与 `Alt+W` 一键切换
 
-- **Single `🎙` toggle button:** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars, plus left-hand 2-key shortcut `Alt+Q`: interrupts playback and jumps straight to `Listening` (`POST /control/interrupt`) while speaking, pauses/resumes while listening or busy, or starts `/voice` in one click via the native messaging pipe.
+CodeWhisper synthesizes Neural TTS at **24kHz (`riff-24khz-16bit-mono-pcm`)** and ships with 3 verified Azure `eastus2` F0 DragonHD V3 presets out of the box — press **`Alt+W`** anywhere in VS Code to hot-cycle and persist immediately (zero Hub restart, zero extra title-bar buttons):
+
+| Preset ID | Display Label | Azure Voice ID | Best For / 适用场景 |
+| --- | --- | --- | --- |
+| `ava` (default) | `Ava (美式 HD V3)` | `en-US-Ava:DragonHDV3Neural` | American English HD V3, 91-language bilingual code-switching |
+| `xiaochen` | `晓辰 (中文 HD V3)` | `zh-CN-Xiaochen:DragonHDV3Neural` | Native Mandarin HD V3, natural conversational bilingual tone |
+| `meera` | `Meera (印度英语 HD V3)` | `en-IN-Meera:DragonHDV3Neural` | Indian English HD V3 for real-world global team listening practice |
+
+See [docs/voices.md](docs/voices.md) for the complete verified voice & role catalog (`en-US`, `zh-CN`, `en-IN`, DragonHD V3 / Omni / Flash / MAI-Voice 2.1, styles, `RolePlayList`), F0 vs S0 comparison, and custom `voice_presets` configuration.
+
+### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`, v0.2.3) / 极简 VS Code 伴侣插件
+
+- **Single `🎙` toggle button + two left-hand shortcuts (`Alt+Q` / `Alt+W`):** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars with **zero extra buttons**. `Alt+Q` interrupts playback and jumps straight to `Listening` (`POST /control/interrupt`) while speaking, pauses/resumes while listening or busy, or starts `/voice` in one click via the native messaging pipe. `Alt+W` hot-cycles your 24kHz HD voice presets (`POST /control/voice`) with a crisp 3.5s Status Bar toast.
 - **Active-only Status Bar:** Shows a single right-hand Status Bar indicator only while voice mode is active or paused in the current workspace; stays completely hidden when idle or when the Hub is offline.
 - **Split-screen visibility & multi-tab Follow-Focus:** Reports exact VS Code window focus, visible Claude panels, and active Claude tab labels to `POST /control/vscode-focus`. Side-by-side layouts (`left code + right Claude`) keep listening seamlessly, while switching to another tab that covers Claude pauses immediately (and suppresses the legacy floating tkinter overlay while connected).
 - **Offline packaging & install:** Zero npm/`vsce` dependencies — package and install via:
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.2.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.3.vsix --force
 ```
 
 ---
@@ -178,8 +199,11 @@ codewhisper start-hub --background          # Run Voice Hub detached in backgrou
 codewhisper start-hub --no-overlay          # Run without floating tkinter HUD
 codewhisper status                          # Show active window, registered sessions, mute/focus state
 codewhisper stop-hub                        # Gracefully shut down the Voice Hub
+codewhisper set-voice --list                # Show current voice and Alt+W presets
+codewhisper set-voice xiaochen              # Hot-switch active voice (preset ID or Azure Voice ID)
+codewhisper audition                        # Audition and compare 24kHz HD voices live
 codewhisper test-speech --coach             # Live TTS -> WAV -> STT + pronunciation round-trip
-codewhisper install-claude --dry-run        # Preview Claude Code MCP + Hook config merge
+codewhisper install-claude --dry-run        # Preview Claude Code MCP + Hook + /voice Skill merge
 ```
 
 ### Common Checks (`codewhisper doctor`)

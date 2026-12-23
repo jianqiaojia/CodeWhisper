@@ -1683,7 +1683,7 @@ async def test_azure_rest_tts_429_retries_once_and_unstyled_cache_is_keyed_by_vo
     assert fake_client.post.await_count == 2
     sleep_mock2.assert_awaited_once_with(0.6)
 
-    # 3. _unstyled_voices is keyed by (voice, style) so switching voice_style still tries the new style
+    # 3. _unstyled_voices is keyed by (voice, style, role) so switching voice_style still tries the new style
     sent_ssml: list[str] = []
 
     async def _capture_post(url: str, *, content: bytes = b"", **kwargs: Any) -> Any:
@@ -1691,7 +1691,7 @@ async def test_azure_rest_tts_429_retries_once_and_unstyled_cache_is_keyed_by_vo
         sent_ssml.append(content.decode("utf-8"))
         return MagicMock(status_code=200, content=wav_ok)
 
-    provider._unstyled_voices.add(("en-US-VoiceA", "cheerful"))
+    provider._unstyled_voices.add(("en-US-VoiceA", "cheerful", ""))
     cfg.voice_style = "friendly"
     fake_client.post = AsyncMock(side_effect=_capture_post)
     out_new_style = await provider.synthesize_wav("New style", voice="en-US-VoiceA")
@@ -1827,7 +1827,7 @@ async def test_azure_rest_tts_style_400_fallback_401_refresh_and_sdk_fallback() 
     # 1. Style 400 fallback + XML escaping
     out1 = await provider.synthesize_wav("Fix a < b & c", voice="en-US-NoStyleVoice")
     assert out1 == wav_ok
-    assert ("en-US-NoStyleVoice", "cheerful") in provider._unstyled_voices
+    assert ("en-US-NoStyleVoice", "cheerful", "") in provider._unstyled_voices
     assert "<mstts:express-as" in sent_payloads[0][0]
     assert "a &lt; b &amp; c" in sent_payloads[0][0]
     assert "<mstts:express-as" not in sent_payloads[1][0]
@@ -2206,4 +2206,189 @@ def test_record_utterance_persistent_mic_resets_no_speech_timeout_after_slow_str
         assert wav_out is not None
     finally:
         mgr.close()
+
+
+def test_azure_build_tts_ssml_supports_style_and_role_with_xml_escaping() -> None:
+    import xml.etree.ElementTree as ET  # noqa: PLC0415
+
+    # Both style and role
+    ssml_both = AzureSpeechProvider._build_tts_ssml(
+        text='Say "hi" & smile',
+        voice="zh-CN-XiaomoNeural",
+        style="cheerful",
+        role="Girl",
+        rate="+5%",
+    )
+    assert '<mstts:express-as style="cheerful" role="Girl">' in ssml_both
+    assert '<prosody rate="+5%">' in ssml_both
+    root = ET.fromstring(ssml_both)
+    express = root.find(".//{https://www.w3.org/2001/mstts}express-as")
+    assert express is not None
+    assert express.attrib == {"style": "cheerful", "role": "Girl"}
+
+    # Role only (empty style)
+    ssml_role_only = AzureSpeechProvider._build_tts_ssml(
+        text="Hello",
+        voice="zh-CN-XiaomoNeural",
+        style="",
+        role="YoungAdultFemale",
+        rate="+0%",
+    )
+    assert '<mstts:express-as role="YoungAdultFemale">' in ssml_role_only
+    assert "style=" not in ssml_role_only
+    assert "<prosody" not in ssml_role_only
+
+    # Escapes quotes/special chars in style & role attributes
+    ssml_esc = AzureSpeechProvider._build_tts_ssml(
+        text="Safe",
+        voice="en-US-Ava:DragonHDV3Neural",
+        style='warm"friendly',
+        role="Mentor&Coach",
+        rate="+5%",
+    )
+    root_esc = ET.fromstring(ssml_esc)
+    express_esc = root_esc.find(".//{https://www.w3.org/2001/mstts}express-as")
+    assert express_esc is not None
+    assert express_esc.attrib["style"] == 'warm"friendly'
+    assert express_esc.attrib["role"] == "Mentor&Coach"
+
+
+@pytest.mark.asyncio
+async def test_azure_rest_tts_uses_24khz_default_dynamic_hot_switch_and_3tuple_unstyled_cache() -> None:
+    wav_ok = generate_chime_wav(duration_ms=30)
+    cfg = AzureSpeechSettings(region="eastus2", use_fast_rest=True)
+    assert cfg.default_voice == "en-US-Ava:DragonHDV3Neural"
+    assert cfg.coach_voice == "en-US-Ava:DragonHDV3Neural"
+    assert cfg.tts_output_format == "riff-24khz-16bit-mono-pcm"
+    assert cfg.voice_style == ""
+    assert cfg.voice_role == ""
+    assert cfg.speech_rate == "+5%"
+
+    resolver = AzureSpeechKeyResolver(cfg)
+    resolver.get_auth_material = AsyncMock(return_value=("tok-24k", None))  # type: ignore[method-assign]
+    provider = AzureSpeechProvider(cfg, key_resolver=resolver)
+
+    sent: list[tuple[str, dict[str, str]]] = []
+    responses: list[Any] = [
+        MagicMock(status_code=200, content=wav_ok),  # default 24kHz Ava
+        MagicMock(status_code=400, content=b"Unsupported role"),  # Xiaomo style+bad role -> 400
+        MagicMock(status_code=200, content=wav_ok),  # plain retry -> 200
+        MagicMock(status_code=200, content=wav_ok),  # cached (voice, style, bad role) skips express-as
+        MagicMock(status_code=200, content=wav_ok),  # hot-switched new role tries express-as again
+    ]
+
+    async def _fake_post(url: str, *, content: bytes = b"", headers: dict[str, str] | None = None, **kwargs: Any) -> Any:
+        _ = url, kwargs
+        sent.append((content.decode("utf-8"), dict(headers or {})))
+        return responses.pop(0)
+
+    fake_client = MagicMock()
+    fake_client.is_closed = False
+    fake_client.post = AsyncMock(side_effect=_fake_post)
+    fake_client.aclose = AsyncMock()
+    provider._http_client = fake_client
+
+    # 1. Default 24kHz output header & HD V3 default voice
+    out1 = await provider.synthesize_wav("Hi Ava")
+    assert out1 == wav_ok
+    assert sent[0][1]["X-Microsoft-OutputFormat"] == "riff-24khz-16bit-mono-pcm"
+    assert 'name="en-US-Ava:DragonHDV3Neural"' in sent[0][0]
+    assert '<prosody rate="+5%">' in sent[0][0]
+    assert "<mstts:express-as" not in sent[0][0]
+
+    # 2. Hot-switch config in-place (style + role + custom rate) -> takes effect immediately on next call
+    cfg.voice_style = "cheerful"
+    cfg.voice_role = "BadRole"
+    cfg.speech_rate = "+10%"
+    out2 = await provider.synthesize_wav("Try role", voice="zh-CN-XiaomoNeural")
+    assert out2 == wav_ok
+    assert ('zh-CN-XiaomoNeural', 'cheerful', 'BadRole') in provider._unstyled_voices
+    assert '<mstts:express-as style="cheerful" role="BadRole">' in sent[1][0]
+    assert '<prosody rate="+10%">' in sent[1][0]
+    assert "<mstts:express-as" not in sent[2][0]
+
+    # 3. Same (voice, style, BadRole) hits 3-tuple cache (skips 400 roundtrip)
+    out3 = await provider.synthesize_wav("Cached skip", voice="zh-CN-XiaomoNeural")
+    assert out3 == wav_ok
+    assert "<mstts:express-as" not in sent[3][0]
+
+    # 4. Changing role to "Girl" is a distinct 3-tuple so express-as is sent again
+    cfg.voice_role = "Girl"
+    out4 = await provider.synthesize_wav("Valid role", voice="zh-CN-XiaomoNeural")
+    assert out4 == wav_ok
+    assert '<mstts:express-as style="cheerful" role="Girl">' in sent[4][0]
+
+    await provider.aclose()
+
+
+def test_azure_sdk_fallback_maps_24khz_and_16khz_output_format() -> None:
+    import azure.cognitiveservices.speech as speechsdk  # noqa: PLC0415
+
+    recorded_formats: list[Any] = []
+    recorded_ssml: list[str] = []
+    recorded_text: list[str] = []
+
+    class _FakeSpeechConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.speech_synthesis_voice_name = ""
+
+        def set_speech_synthesis_output_format(self, fmt: Any) -> None:
+            recorded_formats.append(fmt)
+
+    class _FakeResult:
+        reason = speechsdk.ResultReason.SynthesizingAudioCompleted
+        audio_data = generate_chime_wav(duration_ms=25)
+
+    class _FakeFuture:
+        def get(self) -> Any:
+            return _FakeResult()
+
+    class _FakeSynthesizer:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def speak_text_async(self, text: str) -> Any:
+            recorded_text.append(text)
+            return _FakeFuture()
+
+        def speak_ssml_async(self, ssml: str) -> Any:
+            recorded_ssml.append(ssml)
+            return _FakeFuture()
+
+    with (
+        patch.object(speechsdk, "SpeechConfig", _FakeSpeechConfig),
+        patch.object(speechsdk, "SpeechSynthesizer", _FakeSynthesizer),
+    ):
+        cfg_24 = AzureSpeechSettings(
+            region="eastus2",
+            tts_output_format="riff-24khz-16bit-mono-pcm",
+            voice_style="cheerful",
+            voice_role="Girl",
+            speech_rate="+5%",
+        )
+        p24 = AzureSpeechProvider(cfg_24)
+        wav24 = p24._synthesize_sync("hello", "zh-CN-XiaomoNeural", "tok", None)
+        assert wav24[:4] == b"RIFF"
+
+        cfg_16 = AzureSpeechSettings(
+            region="eastus2",
+            tts_output_format="riff-16khz-16bit-mono-pcm",
+            voice_style="",
+            voice_role="",
+            speech_rate="+0%",
+        )
+        p16 = AzureSpeechProvider(cfg_16)
+        wav16 = p16._synthesize_sync("hello", "en-US-Ava:DragonHDV3Neural", "tok", None)
+        assert wav16[:4] == b"RIFF"
+
+    assert recorded_formats == [
+        speechsdk.SpeechSynthesisOutputFormat.Riff24Khz16BitMonoPcm,
+        speechsdk.SpeechSynthesisOutputFormat.Riff16Khz16BitMonoPcm,
+    ]
+    assert len(recorded_ssml) == 1
+    assert 'style="cheerful" role="Girl"' in recorded_ssml[0]
+    assert '<prosody rate="+5%">' in recorded_ssml[0]
+    assert recorded_text == ["hello"]
+
 

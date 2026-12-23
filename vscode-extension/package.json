@@ -1,8 +1,8 @@
 {
   "name": "codewhisper-voice",
   "displayName": "CodeWhisper Voice",
-  "description": "Minimal VS Code companion for CodeWhisper V2 voice mode: one-click toggle on Claude Code panels, split-screen tab visibility, and multi-tab Follow-Focus.",
-  "version": "0.2.2",
+  "description": "Minimal VS Code companion for CodeWhisper V2 voice mode: one-click toggle on Claude Code panels, split-screen tab visibility, multi-tab Follow-Focus, and Alt+W quick voice switching.",
+  "version": "0.2.3",
   "publisher": "jianqiaojia",
   "license": "MIT",
   "engines": {
@@ -17,6 +17,11 @@
     "claude-code",
     "hands-free"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -37,6 +42,10 @@
         "command": "codewhisper.resumeVoice",
         "title": "CodeWhisper: Resume Voice",
         "icon": "$(debug-pause)"
+      },
+      {
+        "command": "codewhisper.cycleVoice",
+        "title": "CodeWhisper: Switch Voice Preset"
       }
     ],
     "keybindings": [
@@ -44,6 +53,12 @@
         "command": "codewhisper.toggleVoice",
         "key": "alt+q",
         "mac": "alt+q"
+      },
+      {
+        "command": "codewhisper.cycleVoice",
+        "key": "alt+w",
+        "mac": "alt+w",
+        "when": "!findInputFocussed && !searchInputBoxFocus && !terminalFocus"
       }
     ],
     "menus": {

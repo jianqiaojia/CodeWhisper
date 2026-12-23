@@ -22,15 +22,52 @@ DEFAULT_CONFIG_PATH = DEFAULT_DATA_DIR / "config.json"
 DEFAULT_HUB_INFO_PATH = DEFAULT_DATA_DIR / "hub.json"
 DEFAULT_HUB_TOKEN_PATH = DEFAULT_DATA_DIR / "hub.token"
 
-# Curated multi-window Neural TTS voices (sweet female multilingual & bilingual-friendly voices)
+# Curated 24kHz DragonHD V3 multi-window Neural TTS voice pool
 DEFAULT_VOICE_POOL: list[str] = [
-    "zh-CN-XiaoxiaoMultilingualNeural",
-    "zh-CN-XiaoshuangMultilingualNeural",
-    "en-US-AvaMultilingualNeural",
-    "en-US-JennyMultilingualNeural",
-    "zh-CN-XiaoyouMultilingualNeural",
-    "en-US-EmmaMultilingualNeural",
+    "en-US-Ava:DragonHDV3Neural",
+    "zh-CN-Xiaochen:DragonHDV3Neural",
+    "en-IN-Meera:DragonHDV3Neural",
+    "en-US-Jenny:DragonHDV3Neural",
+    "zh-CN-Xiaoxiao:DragonHDFlashLatestNeural",
+    "en-IN-Arjun:DragonHDV3Neural",
 ]
+
+# Default quick-cycle voice presets (used by Alt+W / POST /control/voice / codewhisper set-voice)
+DEFAULT_VOICE_PRESETS: list[dict[str, str]] = [
+    {
+        "id": "ava",
+        "label": "Ava (美式 HD V3)",
+        "voice": "en-US-Ava:DragonHDV3Neural",
+        "style": "",
+        "role": "",
+        "rate": "+5%",
+    },
+    {
+        "id": "xiaochen",
+        "label": "晓辰 (中文 HD V3)",
+        "voice": "zh-CN-Xiaochen:DragonHDV3Neural",
+        "style": "",
+        "role": "",
+        "rate": "+5%",
+    },
+    {
+        "id": "meera",
+        "label": "Meera (印度英语 HD V3)",
+        "voice": "en-IN-Meera:DragonHDV3Neural",
+        "style": "",
+        "role": "",
+        "rate": "+5%",
+    },
+]
+
+
+class VoicePreset(BaseModel):
+    id: str
+    label: str
+    voice: str
+    style: str = ""
+    role: str = ""
+    rate: str = "+5%"
 
 
 class AzureSpeechSettings(BaseModel):
@@ -40,10 +77,15 @@ class AzureSpeechSettings(BaseModel):
     subscription_id: str = ""
     azure_config_dir: str = ""
     sku: str = "F0"
-    default_voice: str = "zh-CN-XiaoxiaoMultilingualNeural"
-    coach_voice: str = "en-US-AvaMultilingualNeural"
-    voice_style: str = "cheerful"
-    speech_rate: str = "+8%"
+    default_voice: str = "en-US-Ava:DragonHDV3Neural"
+    coach_voice: str = "en-US-Ava:DragonHDV3Neural"
+    voice_style: str = ""
+    voice_role: str = ""
+    speech_rate: str = "+5%"
+    tts_output_format: str = "riff-24khz-16bit-mono-pcm"
+    voice_presets: list[VoicePreset] = Field(
+        default_factory=lambda: [VoicePreset(**p) for p in DEFAULT_VOICE_PRESETS]
+    )
     use_fast_rest: bool = True
     bilingual_languages: list[str] = Field(default_factory=lambda: ["zh-CN", "en-US"])
     sts_refresh_sec: int = 480
@@ -263,6 +305,59 @@ def save_config(cfg: CodeWhisperConfig, path: Path | None = None) -> Path:
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
     return cfg_path
+
+
+def persist_voice_settings(
+    voice: str,
+    style: str,
+    role: str,
+    rate: str,
+    path: Path | None = None,
+) -> bool:
+    """Safely update ONLY voice fields inside an existing config.json via atomic replace.
+
+    Returns False without creating files if the target config.json does not exist yet
+    or cannot be parsed as a JSON object.
+    """
+    cfg_path = path if path is not None else get_config_path()
+    if not cfg_path.exists():
+        return False
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Skipping voice persistence: failed to read %s (%s)", cfg_path, exc)
+        return False
+    if not isinstance(raw, dict):
+        logger.warning("Skipping voice persistence: %s does not contain a JSON object", cfg_path)
+        return False
+
+    azure_section = raw.get("azure")
+    if not isinstance(azure_section, dict):
+        azure_section = {}
+        raw["azure"] = azure_section
+    azure_section["default_voice"] = voice
+    azure_section["voice_style"] = style
+    azure_section["voice_role"] = role
+    azure_section["speech_rate"] = rate
+
+    tmp_path = cfg_path.parent / f".{cfg_path.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(raw, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, cfg_path)
+        return True
+    except OSError as exc:
+        logger.warning("Failed to persist voice settings to %s: %s", cfg_path, exc)
+        return False
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _canonical_path(raw_path: str) -> Path:

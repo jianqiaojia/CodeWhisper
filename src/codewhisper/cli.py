@@ -6,7 +6,9 @@ Subcommands:
   - `status`
   - `doctor`
   - `test-speech [--cwd PATH] [--text TEXT] [--coach]`
-  - `install-claude [--dry-run]`
+  - `set-voice [TARGET] [--style STYLE] [--role ROLE] [--rate RATE] [--list]`
+  - `audition [--voices VOICES]`
+  - `install-claude [--dry-run] [--update-skill]`
 """
 
 from __future__ import annotations
@@ -18,9 +20,11 @@ import importlib.util
 import json
 import os
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -30,13 +34,16 @@ import httpx
 
 from codewhisper import __version__
 from codewhisper.config import (
+    DEFAULT_VOICE_PRESETS,
     CodeWhisperConfig,
+    VoicePreset,
     evaluate_workspace_compliance,
     get_config_path,
     get_data_dir,
     get_hub_info_path,
     get_hub_token_path,
     load_config,
+    persist_voice_settings,
     read_hub_info,
     read_hub_token,
 )
@@ -165,6 +172,9 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     )
     print(f"  Muted           : {data.get('muted')} | Queue depth: {data.get('queue_depth', 0)}")
     print(f"  Azure Speech F0 : ready={data.get('azure_ready')} (region={data.get('azure_region') or 'n/a'})")
+    if data.get("current_voice"):
+        cur_label = data.get("current_voice_label") or data.get("current_voice")
+        print(f"  Active Voice    : {cur_label} ({data.get('current_voice')})")
     print(f"  Foreground      : {data.get('foreground_title') or '(unknown)'}")
     print(f"  Active Session  : {data.get('active_session_id') or '(none)'} (pinned={data.get('pinned_session_id') or 'none'})")
 
@@ -377,38 +387,43 @@ async def _run_test_speech(cwd: str, text: str, coach: bool) -> int:
         await provider.warm_up()
         print("Note: Testing local fallback speech provider.")
 
-    voice = cfg.azure.coach_voice if coach else cfg.azure.default_voice
-    print(f"Synthesizing ({provider.name}, voice={voice}): {text!r}")
-    t0 = time.perf_counter()
-    wav_bytes = await provider.synthesize_wav(text, voice=voice)
-    tts_ms = (time.perf_counter() - t0) * 1000.0
-    print(f"TTS output : {len(wav_bytes)} bytes WAV in {tts_ms:.0f} ms")
+    try:
+        voice = cfg.azure.coach_voice if coach else cfg.azure.default_voice
+        print(f"Synthesizing ({provider.name}, voice={voice}): {text!r}")
+        t0 = time.perf_counter()
+        wav_bytes = await provider.synthesize_wav(text, voice=voice)
+        tts_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"TTS output : {len(wav_bytes)} bytes WAV in {tts_ms:.0f} ms")
 
-    if not wav_bytes:
-        print("TTS returned empty WAV bytes.")
-        return 1
+        if not wav_bytes:
+            print("TTS returned empty WAV bytes.")
+            return 1
 
-    lang = "en-US" if coach else "auto"
-    print(f"Recognizing WAV in-memory (language={lang}, coach_mode={coach})...")
-    t1 = time.perf_counter()
-    result = await provider.recognize_wav(wav_bytes, language=lang, coach_mode=coach)
-    stt_ms = (time.perf_counter() - t1) * 1000.0
+        lang = "en-US" if coach else "auto"
+        print(f"Recognizing WAV in-memory (language={lang}, coach_mode={coach})...")
+        t1 = time.perf_counter()
+        result = await provider.recognize_wav(wav_bytes, language=lang, coach_mode=coach)
+        stt_ms = (time.perf_counter() - t1) * 1000.0
 
-    print(f"STT status : {result.status} ({stt_ms:.0f} ms, provider={result.provider})")
-    print(f"Transcript : {result.text!r}")
-    print(f"Language   : {result.detected_language or '(n/a)'}")
-    if result.error:
-        print(f"Error      : {result.error}")
-    if result.pronunciation is not None:
-        p = result.pronunciation
-        print(
-            f"Pronunciation: overall={p.pronunciation:.1f}, accuracy={p.accuracy:.1f}, "
-            f"fluency={p.fluency:.1f}, completeness={p.completeness:.1f}, "
-            f"prosody={p.prosody if p.prosody is not None else 'n/a'}, "
-            f"flagged={p.flagged_words}"
-        )
+        print(f"STT status : {result.status} ({stt_ms:.0f} ms, provider={result.provider})")
+        print(f"Transcript : {result.text!r}")
+        print(f"Language   : {result.detected_language or '(n/a)'}")
+        if result.error:
+            print(f"Error      : {result.error}")
+        if result.pronunciation is not None:
+            p = result.pronunciation
+            print(
+                f"Pronunciation: overall={p.pronunciation:.1f}, accuracy={p.accuracy:.1f}, "
+                f"fluency={p.fluency:.1f}, completeness={p.completeness:.1f}, "
+                f"prosody={p.prosody if p.prosody is not None else 'n/a'}, "
+                f"flagged={p.flagged_words}"
+            )
 
-    return 0 if result.status in ("ok", "unsupported") else 1
+        return 0 if result.status in ("ok", "unsupported") else 1
+    finally:
+        aclose = getattr(provider, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
 
 def _cmd_test_speech(args: argparse.Namespace) -> int:
@@ -489,10 +504,332 @@ def _merge_hook_entries(
     return updated
 
 
+def _bundled_voice_skill_path() -> Path:
+    return Path(__file__).resolve().parents[2] / "skills" / "voice" / "SKILL.md"
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """Return True if `path` is a symlink or Windows directory junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(str(path)):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _resolve_presets(cfg: CodeWhisperConfig) -> list[VoicePreset]:
+    presets = list(cfg.azure.voice_presets or [])
+    if not presets:
+        presets = [VoicePreset(**p) for p in DEFAULT_VOICE_PRESETS]
+    return presets
+
+
+def _write_or_update_voice_config(
+    cfg_path: Path,
+    *,
+    voice: str,
+    style: str,
+    role: str,
+    rate: str,
+) -> bool:
+    """Persist voice settings into `cfg_path`, creating a minimal config file if missing."""
+    if cfg_path.exists():
+        return persist_voice_settings(
+            voice=voice,
+            style=style,
+            role=role,
+            rate=rate,
+            path=cfg_path,
+        )
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "azure": {
+            "default_voice": voice,
+            "voice_style": style,
+            "voice_role": role,
+            "speech_rate": rate,
+        }
+    }
+    tmp_path = cfg_path.parent / f".{cfg_path.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, cfg_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _notify_running_hub_voice(
+    cfg: CodeWhisperConfig,
+    *,
+    preset_id: str | None,
+    voice: str | None,
+    style: str,
+    role: str,
+    rate: str,
+) -> tuple[bool, str]:
+    """If the local Voice Hub is running and healthy, apply the voice switch live via POST /control/voice."""
+    token = read_hub_token()
+    if not token:
+        return False, "Hub not running (no hub.token)"
+    base_url = _resolve_hub_url(cfg)
+    try:
+        health = httpx.get(f"{base_url}/health", timeout=0.8)
+        if health.status_code != 200 or health.json().get("status") != "ok":
+            return False, f"Hub health returned HTTP {health.status_code}"
+    except Exception:
+        return False, f"Hub not reachable at {base_url}"
+
+    payload: dict[str, Any] = {
+        "cycle": False,
+        "preset_id": preset_id,
+        "voice": None if preset_id else voice,
+        "style": style,
+        "role": role,
+        "rate": rate,
+        "persist": False,
+    }
+    try:
+        resp = httpx.post(
+            f"{base_url}/control/voice",
+            headers={"Authorization": f"Bearer {token}"},
+            json=payload,
+            timeout=2.5,
+        )
+        if resp.status_code == 200:
+            return True, f"applied live on Hub ({base_url})"
+        if resp.status_code == 400 and preset_id and voice:
+            # Config may have gained a custom preset after Hub startup; fall back to resolved voice ShortName.
+            fallback_payload = {
+                "cycle": False,
+                "preset_id": None,
+                "voice": voice,
+                "style": style,
+                "role": role,
+                "rate": rate,
+                "persist": False,
+            }
+            resp2 = httpx.post(
+                f"{base_url}/control/voice",
+                headers={"Authorization": f"Bearer {token}"},
+                json=fallback_payload,
+                timeout=2.5,
+            )
+            if resp2.status_code == 200:
+                return True, f"applied live on Hub ({base_url})"
+        return False, f"Hub /control/voice returned HTTP {resp.status_code}: {resp.text}"
+    except Exception as exc:
+        return False, f"failed to notify Hub ({exc})"
+
+
+def _cmd_set_voice(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    presets = _resolve_presets(cfg)
+
+    if args.list or not args.target:
+        cur_voice = cfg.azure.default_voice
+        cur_style = cfg.azure.voice_style
+        cur_role = cfg.azure.voice_role
+        cur_rate = cfg.azure.speech_rate
+        print(
+            f"Current voice : {cur_voice} "
+            f"(style={cur_style or '(none)'}, role={cur_role or '(none)'}, "
+            f"rate={cur_rate or '+0%'}, format={cfg.azure.tts_output_format})"
+        )
+        print("Configured presets:")
+        for preset in presets:
+            marker = (
+                "*"
+                if (
+                    preset.voice.strip().lower() == cur_voice.strip().lower()
+                    and preset.style.strip().lower() == cur_style.strip().lower()
+                    and preset.role.strip().lower() == cur_role.strip().lower()
+                )
+                else " "
+            )
+            extras = []
+            if preset.style:
+                extras.append(f"style={preset.style}")
+            if preset.role:
+                extras.append(f"role={preset.role}")
+            if preset.rate:
+                extras.append(f"rate={preset.rate}")
+            extra_str = f" [{', '.join(extras)}]" if extras else ""
+            print(f"  {marker} {preset.id:<12} {preset.label} -> {preset.voice}{extra_str}")
+        if not args.list and not args.target:
+            print("\nTip: run `codewhisper set-voice <preset_id|AzureVoiceShortName>` to switch.")
+        return 0
+
+    raw_target = args.target.strip()
+    if not raw_target:
+        print("Error: target voice or preset id must not be empty.")
+        return 1
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in "<>\"'&" for ch in raw_target):
+        print(f"Error: invalid characters in voice target: {raw_target!r}")
+        return 1
+
+    matched_preset: VoicePreset | None = None
+    target_lower = raw_target.lower()
+    for p in presets:
+        if p.id.strip().lower() == target_lower:
+            matched_preset = p
+            break
+
+    if matched_preset is not None:
+        new_voice = matched_preset.voice.strip()
+        new_style = matched_preset.style.strip() if args.style is None else args.style.strip()
+        new_role = matched_preset.role.strip() if args.role is None else args.role.strip()
+        new_rate = (matched_preset.rate or "+5%").strip() if args.rate is None else args.rate.strip()
+        preset_id: str | None = matched_preset.id
+        display_label = matched_preset.label
+    else:
+        new_voice = raw_target
+        new_style = "" if args.style is None else args.style.strip()
+        new_role = "" if args.role is None else args.role.strip()
+        new_rate = (cfg.azure.speech_rate or "+5%").strip() if args.rate is None else args.rate.strip()
+        preset_id = None
+        display_label = new_voice
+
+    for field_name, field_val in (("style", new_style), ("role", new_role), ("rate", new_rate)):
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in "<>\"'&" for ch in field_val):
+            print(f"Error: invalid characters in --{field_name}: {field_val!r}")
+            return 1
+
+    cfg_path = get_config_path()
+    persisted = _write_or_update_voice_config(
+        cfg_path,
+        voice=new_voice,
+        style=new_style,
+        role=new_role,
+        rate=new_rate,
+    )
+    if not persisted:
+        print(f"Error: failed to update {cfg_path}")
+        return 1
+
+    live_ok, live_msg = _notify_running_hub_voice(
+        cfg,
+        preset_id=preset_id,
+        voice=new_voice,
+        style=new_style,
+        role=new_role,
+        rate=new_rate,
+    )
+
+    print(f"Voice set to  : {display_label} ({new_voice})")
+    print(f"  style={new_style or '(none)'} | role={new_role or '(none)'} | rate={new_rate or '+0%'}")
+    print(f"  Config saved: {cfg_path}")
+    print(f"  Live Hub    : {'OK - ' if live_ok else 'Skipped - '}{live_msg}")
+    return 0
+
+
+def _audition_sample_text(voice: str) -> str:
+    lower = (voice or "").strip().lower()
+    if lower.startswith("zh-"):
+        return "你好，这是 24kHz 高清语音试听。所有测试都通过了，可以直接开始语音对话。"
+    if lower.startswith("en-in"):
+        return "Hello! All unit tests are green. Let's review the deployment plan together."
+    return "Hello! All unit tests are passing. Ready to review the next pull request."
+
+
+async def _run_audition(voices_arg: str | None) -> int:
+    from codewhisper.speech.audio_io import AudioDeviceManager
+    from codewhisper.speech.azure_speech import AzureSpeechProvider
+
+    cfg = load_config()
+    items: list[tuple[str, str, str, str, str]] = []  # (label, voice, style, role, rate)
+    if voices_arg and voices_arg.strip():
+        for raw in voices_arg.split(","):
+            v = raw.strip()
+            if v:
+                items.append((v, v, "", "", cfg.azure.speech_rate or "+5%"))
+    else:
+        for p in _resolve_presets(cfg):
+            items.append((f"{p.id}: {p.label}", p.voice, p.style, p.role, p.rate or "+5%"))
+
+    if not items:
+        print("No voices specified to audition.")
+        return 1
+
+    provider = AzureSpeechProvider(cfg.azure)
+    await provider.warm_up()
+    if not provider.is_ready():
+        print("Azure Speech provider is not ready (check ~/.codewhisper/config.json or AZURE_SPEECH_KEY).")
+        return 1
+
+    audio = AudioDeviceManager()
+    orig_style = cfg.azure.voice_style
+    orig_role = cfg.azure.voice_role
+    orig_rate = cfg.azure.speech_rate
+    try:
+        print(f"Auditioning {len(items)} voice(s) at format={cfg.azure.tts_output_format}:")
+        for idx, (label, voice, style, role, rate) in enumerate(items, start=1):
+            cfg.azure.voice_style = style
+            cfg.azure.voice_role = role
+            cfg.azure.speech_rate = rate
+            sample = _audition_sample_text(voice)
+            print(f"\n[{idx}/{len(items)}] {label} ({voice})")
+            t0 = time.perf_counter()
+            try:
+                wav = await provider.synthesize_wav(sample, voice=voice)
+            except Exception as exc:
+                print(f"  [ERROR] Failed to synthesize {voice}: {exc}")
+                continue
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            print(f"  Synthesized {len(wav)} bytes in {elapsed_ms:.0f} ms — playing...")
+            await asyncio.to_thread(
+                audio.play_wav_interruptible,
+                wav,
+                threading.Event(),
+                cfg.audio.chunk_ms,
+            )
+    finally:
+        cfg.azure.voice_style = orig_style
+        cfg.azure.voice_role = orig_role
+        cfg.azure.speech_rate = orig_rate
+        audio.close()
+        await provider.aclose()
+
+    print("\nAudition complete. Run `codewhisper set-voice <preset_id|voice>` to pick your favorite.")
+    return 0
+
+
+def _cmd_audition(args: argparse.Namespace) -> int:
+    return asyncio.run(_run_audition(args.voices))
+
+
 def _cmd_install_claude(args: argparse.Namespace) -> int:
     home = Path.home()
     claude_json_path = home / ".claude.json"
     claude_settings_path = home / ".claude" / "settings.json"
+    skill_src = _bundled_voice_skill_path()
+    skill_dir = home / ".claude" / "skills" / "voice"
+    skill_dst = skill_dir / "SKILL.md"
+    update_skill = bool(getattr(args, "update_skill", False))
 
     mcp_cmd, mcp_args = _resolve_script_command("codewhisper-mcp", "codewhisper.mcp_bridge.server")
     hook_cmd, hook_prefix_args = _resolve_script_command("codewhisper-hook", "codewhisper.hooks.runner")
@@ -571,6 +908,25 @@ def _cmd_install_claude(args: argparse.Namespace) -> int:
     hooks["Stop"] = _merge_hook_entries(stop_groups, stop_hook_cmd, hook_markers)
     hooks["Notification"] = _merge_hook_entries(notify_groups, notify_hook_cmd, hook_markers)
 
+    # 3. Determine ~/.claude/skills/voice/SKILL.md installation action
+    skills_root = home / ".claude" / "skills"
+    skill_dst_exists = skill_dst.exists() or _is_link_or_reparse(skill_dst)
+    skill_is_linked = (
+        _is_link_or_reparse(skills_root)
+        or _is_link_or_reparse(skill_dir)
+        or _is_link_or_reparse(skill_dst)
+    )
+    if not skill_src.is_file():
+        skill_action = "missing_source"
+    elif skill_is_linked:
+        skill_action = "skip_linked"
+    elif not skill_dst_exists:
+        skill_action = "install"
+    elif update_skill:
+        skill_action = "update"
+    else:
+        skill_action = "skip_existing"
+
     if args.dry_run:
         print("=== DRY RUN: no files modified ===")
         print(f"\n[Target 1] {claude_json_path} -> mcpServers.codewhisper:")
@@ -589,6 +945,17 @@ def _cmd_install_claude(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
+        print(f"\n[Target 3] {skill_dst}:")
+        if skill_action == "install":
+            print(f"  Would install bundled /voice skill from {skill_src}")
+        elif skill_action == "update":
+            print(f"  Would update /voice skill from {skill_src} (--update-skill)")
+        elif skill_action == "skip_linked":
+            print(f"  [SKIP] Existing skill preserved at {skill_dir} (symlink/junction detected)")
+        elif skill_action == "skip_existing":
+            print(f"  [SKIP] Existing skill preserved at {skill_dir} (pass --update-skill to overwrite)")
+        else:
+            print(f"  [WARN] Bundled skill source not found at {skill_src}")
         return 0
 
     claude_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -602,6 +969,21 @@ def _cmd_install_claude(args: argparse.Namespace) -> int:
 
     print(f"Updated {claude_json_path}" + (f" (backup: {bak1})" if bak1 else ""))
     print(f"Updated {claude_settings_path}" + (f" (backup: {bak2})" if bak2 else ""))
+
+    if skill_action == "install":
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(skill_src, skill_dst)
+        print(f"Installed bundled /voice skill at {skill_dst}")
+    elif skill_action == "update":
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        bak_skill = _backup_file(skill_dst)
+        shutil.copy2(skill_src, skill_dst)
+        print(f"Updated /voice skill at {skill_dst}" + (f" (backup: {bak_skill})" if bak_skill else ""))
+    elif skill_action in ("skip_linked", "skip_existing"):
+        print(f"[SKIP] Existing skill preserved at {skill_dir}")
+    else:
+        print(f"[WARN] Bundled skill source not found at {skill_src}")
+
     print("Restart VS Code Claude Code windows to load the `codewhisper` MCP server and hooks.")
     return 0
 
@@ -639,17 +1021,62 @@ def build_parser() -> argparse.ArgumentParser:
     p_test.add_argument("--coach", action="store_true", help="Enable en-US Pronunciation Assessment scoring.")
     p_test.set_defaults(func=_cmd_test_speech)
 
+    p_set_voice = sub.add_parser(
+        "set-voice",
+        help="Switch active Azure TTS voice by preset id or Azure voice ShortName (persists & hot-reloads Hub).",
+    )
+    p_set_voice.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Preset id (e.g. ava, xiaochen, meera) or full Azure voice ShortName.",
+    )
+    p_set_voice.add_argument("--style", type=str, default=None, help="Optional SSML speaking style (empty string to clear).")
+    p_set_voice.add_argument("--role", type=str, default=None, help="Optional SSML roleplay persona (empty string to clear).")
+    p_set_voice.add_argument("--rate", type=str, default=None, help="Optional SSML prosody rate (e.g. +5%%, +0%%).")
+    p_set_voice.add_argument("--list", action="store_true", help="List configured voice presets and current active voice.")
+    p_set_voice.set_defaults(func=_cmd_set_voice)
+
+    p_audition = sub.add_parser(
+        "audition",
+        help="Synthesize and play short 24kHz voice samples for configured presets or custom voices.",
+    )
+    p_audition.add_argument(
+        "--voices",
+        type=str,
+        default=None,
+        help="Comma-separated Azure voice ShortNames to audition instead of configured presets.",
+    )
+    p_audition.set_defaults(func=_cmd_audition)
+
     p_install = sub.add_parser(
         "install-claude",
-        help="Safely merge CodeWhisper MCP server, hooks, and permissions into ~/.claude.json and ~/.claude/settings.json.",
+        help="Safely merge CodeWhisper MCP server, hooks, permissions, and bundled /voice skill into ~/.claude.",
     )
     p_install.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files.")
+    p_install.add_argument(
+        "--update-skill",
+        action="store_true",
+        help="Overwrite an existing non-symlinked ~/.claude/skills/voice/SKILL.md with the bundled copy.",
+    )
     p_install.set_defaults(func=_cmd_install_claude)
 
     return parser
 
 
+def _configure_stdio_utf8() -> None:
+    """Prevent UnicodeEncodeError on Windows cp1252/gbk pipes when printing CJK labels."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

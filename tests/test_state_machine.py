@@ -23,6 +23,7 @@ from codewhisper.models import (
     SpeechProviderKind,
     StartVoiceRequest,
     StopHookRequest,
+    VoiceSwitchControlRequest,
     VSCodeFocusRequest,
 )
 from codewhisper.speech.audio_io import generate_chime_wav
@@ -2709,13 +2710,13 @@ async def test_standby_upgrade_via_start_voice_and_pin_assigns_distinct_voices_f
     res1 = await engine.start_voice_in_session(StartVoiceRequest(workspace_path=r"C:\Personal\RepoA"))
     assert res1["started"] is True
     assert s1.enrolled_voice is True
-    assert s1.voice_name == pool[0] == "zh-CN-XiaoxiaoMultilingualNeural"
+    assert s1.voice_name == pool[0] == "en-US-Ava:DragonHDV3Neural"
 
     # Upgrade standby-b via start_voice_in_session -> gets pool[1], never duplicating pool[0]
     res2 = await engine.start_voice_in_session(StartVoiceRequest(workspace_path=r"C:\Personal\RepoB"))
     assert res2["started"] is True
     assert s2.enrolled_voice is True
-    assert s2.voice_name == pool[1] == "zh-CN-XiaoshuangMultilingualNeural"
+    assert s2.voice_name == pool[1] == "zh-CN-Xiaochen:DragonHDV3Neural"
     assert s2.voice_name != s1.voice_name
 
     # Upgrade standby-c via pin_session(session_id) -> gets pool[2], distinct from both s1 and s2
@@ -2827,5 +2828,146 @@ async def test_interrupt_speaking_during_synthesis_skips_playback_and_is_noop_in
     assert engine.sessions["s-cw"].state == SessionState.BUSY
 
     await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_set_or_cycle_voice_presets_custom_voice_validation_and_safe_persistence(
+    tmp_path: Any,
+) -> None:
+    import json
+    from pathlib import Path
+
+    cfg_file = Path(tmp_path) / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "hub": {"port": 8765, "custom_marker": "preserve-me"},
+                "azure": {
+                    "region": "eastus2",
+                    "account_name": "my-speech-account",
+                    "default_voice": "en-US-Ava:DragonHDV3Neural",
+                    "voice_style": "",
+                    "voice_role": "",
+                    "speech_rate": "+5%",
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+        config_path=cfg_file,
+    )
+    s1 = engine.register_session(RegisterSessionRequest(session_id="tab-1", cwd=r"C:\Personal\CodeWhisper"))
+    s2 = engine.register_session(RegisterSessionRequest(session_id="tab-2", cwd=r"C:\Personal\F"))
+
+    # Initial status reports current_voice and current_voice_label from default Ava preset
+    st0 = engine.get_status()
+    assert st0.current_voice == "en-US-Ava:DragonHDV3Neural"
+    assert st0.current_voice_label == "Ava (美式 HD V3)"
+
+    # 1. Cycle presets: ava -> xiaochen -> meera -> ava
+    r1 = engine.set_or_cycle_voice(VoiceSwitchControlRequest(cycle=True, persist=True))
+    assert r1 == {
+        "ok": True,
+        "preset_id": "xiaochen",
+        "label": "晓辰 (中文 HD V3)",
+        "voice": "zh-CN-Xiaochen:DragonHDV3Neural",
+        "style": "",
+        "role": "",
+        "rate": "+5%",
+        "persisted": True,
+    }
+    assert s1.voice_name == "zh-CN-Xiaochen:DragonHDV3Neural"
+    assert s2.voice_name == "zh-CN-Xiaochen:DragonHDV3Neural"
+
+    r2 = engine.set_or_cycle_voice(VoiceSwitchControlRequest(cycle=True, persist=True))
+    assert r2["preset_id"] == "meera"
+    assert r2["voice"] == "en-IN-Meera:DragonHDV3Neural"
+    assert r2["label"] == "Meera (印度英语 HD V3)"
+    assert r2["persisted"] is True
+
+    r3 = engine.set_or_cycle_voice(VoiceSwitchControlRequest(cycle=True, persist=False))
+    assert r3["preset_id"] == "ava"
+    assert r3["voice"] == "en-US-Ava:DragonHDV3Neural"
+    assert r3["persisted"] is False
+
+    # Config on disk still has Meera (from r2) and preserved unrelated keys untouched!
+    saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert saved["hub"]["custom_marker"] == "preserve-me"
+    assert saved["azure"]["account_name"] == "my-speech-account"
+    assert saved["azure"]["default_voice"] == "en-IN-Meera:DragonHDV3Neural"
+
+    # 2. Explicit preset_id with style/rate override
+    r_pre = engine.set_or_cycle_voice(
+        VoiceSwitchControlRequest(preset_id="xiaochen", rate="+8%", persist=True)
+    )
+    assert r_pre["preset_id"] == "xiaochen"
+    assert r_pre["voice"] == "zh-CN-Xiaochen:DragonHDV3Neural"
+    assert r_pre["rate"] == "+8%"
+    assert r_pre["persisted"] is True
+
+    # 3. Explicit custom voice + style + role + rate
+    r_custom = engine.set_or_cycle_voice(
+        VoiceSwitchControlRequest(
+            voice="zh-CN-XiaomoNeural",
+            style="cheerful",
+            role="Girl",
+            rate="+3%",
+            persist=True,
+        )
+    )
+    assert r_custom == {
+        "ok": True,
+        "preset_id": "",
+        "label": "zh-CN-XiaomoNeural",
+        "voice": "zh-CN-XiaomoNeural",
+        "style": "cheerful",
+        "role": "Girl",
+        "rate": "+3%",
+        "persisted": True,
+    }
+    assert engine.get_status().current_voice == "zh-CN-XiaomoNeural"
+    assert engine.get_status().current_voice_label == "zh-CN-XiaomoNeural"
+
+    # Switching to another raw voice without explicit style/role resets style/role to ""
+    r_reset = engine.set_or_cycle_voice(
+        VoiceSwitchControlRequest(voice="en-IN-Arjun:DragonHDV3Neural", persist=True)
+    )
+    assert r_reset["voice"] == "en-IN-Arjun:DragonHDV3Neural"
+    assert r_reset["style"] == ""
+    assert r_reset["role"] == ""
+    assert s1.voice_name == "en-IN-Arjun:DragonHDV3Neural"
+
+    # 4. Invalid preset_id and invalid XML/control chars in voice raise ValueError
+    with pytest.raises(ValueError, match="Unknown voice preset"):
+        engine.set_or_cycle_voice(VoiceSwitchControlRequest(preset_id="nonexistent-preset"))
+
+    with pytest.raises(ValueError, match="Invalid characters"):
+        engine.set_or_cycle_voice(VoiceSwitchControlRequest(voice='en-US-Bad"><script>'))
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        engine.set_or_cycle_voice(VoiceSwitchControlRequest(voice="   "))
+
+    # 5. Engine without config_path (default in unit tests) never touches disk
+    engine_no_disk = VoiceHubEngine(
+        _make_config(),
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+    r_nodisk = engine_no_disk.set_or_cycle_voice(VoiceSwitchControlRequest(cycle=True, persist=True))
+    assert r_nodisk["ok"] is True
+    assert r_nodisk["persisted"] is False
+
+    await engine.shutdown()
+    await engine_no_disk.shutdown()
+
 
 
