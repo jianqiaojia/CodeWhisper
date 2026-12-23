@@ -79,31 +79,25 @@ async def test_live_azure_speech_f0_and_hub_mcp_hook_e2e(tmp_path: Path):
     assert rec_coach.pronunciation is not None
     assert rec_coach.pronunciation.accuracy > 50
 
-    # Prepare an isolated personal workspace and a synthetic corporate git repo inside tmp_path
+    # Prepare two isolated workspaces inside tmp_path (including a synthetic git repo)
     personal_ws = tmp_path / "personal_workspace"
     personal_ws.mkdir(parents=True, exist_ok=True)
-    corp_ws = tmp_path / "corp_repo"
-    (corp_ws / ".git").mkdir(parents=True, exist_ok=True)
-    (corp_ws / ".git" / "config").write_text(
-        '[remote "origin"]\n\turl = https://dev.azure.com/microsoft/SyntheticOrg/_git/repo\n',
+    second_ws = tmp_path / "second_repo"
+    (second_ws / ".git").mkdir(parents=True, exist_ok=True)
+    (second_ws / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://dev.azure.com/example-org/SyntheticOrg/_git/repo\n',
         encoding="utf-8",
     )
 
-    # Ensure isolated config allows `personal_ws` (and `tmp_path`) while corporate git remote still blocks `corp_ws`.
     # Disable follow_focus by default in the isolated test Hub so Win32 FocusWatcher polling
     # whatever desktop window is active during pytest cannot pause `/converse`.
     cfg_data: dict = json.loads(isolated_cfg_path.read_text(encoding="utf-8")) if isolated_cfg_path.is_file() else {}
     hub_data = cfg_data.setdefault("hub", {})
     hub_data["follow_focus"] = False
-    compliance_data = cfg_data.setdefault("compliance", {})
-    allowed_paths = list(compliance_data.get("personal_azure_allowed_paths") or [])
-    if str(personal_ws) not in allowed_paths:
-        allowed_paths.append(str(personal_ws))
-    compliance_data["personal_azure_allowed_paths"] = allowed_paths
-    compliance_data["block_corporate_git_remotes"] = True
+    cfg_data.pop("compliance", None)
     isolated_cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
 
-    # 2. Live singleton Hub + Security + Multi-Window SFI Compliance + MCP stdio + Stop Hook
+    # 2. Live singleton Hub + Security + Multi-Window + MCP stdio + Stop Hook
     port = 18765
     base = f"http://127.0.0.1:{port}"
     venv_scripts = Path(sys.executable).parent
@@ -150,7 +144,7 @@ async def test_live_azure_speech_f0_and_hub_mcp_hook_e2e(tmp_path: Path):
                 await cli.get(f"{base}/status", headers={**hdr, "Origin": "https://evil.example"})
             ).status_code == 403
 
-            # Multi-window registration: 1 personal + 1 synthetic corporate git remote repo
+            # Multi-window registration: all workspaces use Azure Speech directly (no directory restrictions)
             r1 = await cli.post(
                 f"{base}/sessions/register",
                 headers=hdr,
@@ -159,11 +153,11 @@ async def test_live_azure_speech_f0_and_hub_mcp_hook_e2e(tmp_path: Path):
             r2 = await cli.post(
                 f"{base}/sessions/register",
                 headers=hdr,
-                json={"session_id": "win-corp", "cwd": str(corp_ws)},
+                json={"session_id": "win-second", "cwd": str(second_ws)},
             )
             s1, s2 = r1.json(), r2.json()
             assert s1["provider"] == "azure_personal_f0"
-            assert s2["provider"] == "local_fallback"
+            assert s2["provider"] == "azure_personal_f0"
             assert s1["voice_name"] != s2["voice_name"]
 
             # Pin personal session & exercise live Azure F0 /converse

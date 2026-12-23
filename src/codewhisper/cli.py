@@ -312,7 +312,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"[WARN] Audio I/O    : probe error ({exc})")
 
-    # 4. Config file & SFI Compliance for current cwd
+    # 4. Config file & speech provider for current cwd
     cfg_path = get_config_path()
     cfg = load_config()
     if cfg_path.exists():
@@ -322,9 +322,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 
     cwd = os.getcwd()
     decision = evaluate_workspace_compliance(cwd, cfg.compliance)
-    comp_tag = "PASS" if decision.allowed_personal_azure else "INFO"
-    print(f"[{comp_tag}] Compliance   : cwd={cwd}")
-    print(f"                      provider={decision.provider.value} | {decision.reason}")
+    print(f"[PASS] Provider     : {decision.provider.value} (all workspaces allowed)")
+    print(f"                      cwd={cwd}")
 
     # 5. Azure Speech F0 readiness (never prints key!)
     az_ok, az_msg = _check_azure_speech_readiness(cfg)
@@ -361,7 +360,7 @@ async def _run_test_speech(cwd: str, text: str, coach: bool) -> int:
     cfg = load_config()
     decision = evaluate_workspace_compliance(cwd, cfg.compliance)
     print(f"Workspace  : {cwd}")
-    print(f"Compliance : provider={decision.provider.value} ({decision.reason})")
+    print(f"Provider   : {decision.provider.value} ({decision.reason})")
 
     if decision.provider == SpeechProviderKind.AZURE_PERSONAL_F0:
         from codewhisper.speech.azure_speech import AzureSpeechProvider
@@ -376,7 +375,7 @@ async def _run_test_speech(cwd: str, text: str, coach: bool) -> int:
 
         provider = LocalFallbackProvider()
         await provider.warm_up()
-        print("Note: Workspace routed to local_fallback per SFI guard; testing local provider.")
+        print("Note: Testing local fallback speech provider.")
 
     voice = cfg.azure.coach_voice if coach else cfg.azure.default_voice
     print(f"Synthesizing ({provider.name}, voice={voice}): {text!r}")
@@ -628,14 +627,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Show Voice Hub and multi-window VS Code session status.")
     p_status.set_defaults(func=_cmd_status)
 
-    p_doctor = sub.add_parser("doctor", help="Run diagnostics for Python, audio, compliance, Azure F0, Maestro, and Hub.")
+    p_doctor = sub.add_parser("doctor", help="Run diagnostics for Python, audio, Azure F0, Maestro, and Hub.")
     p_doctor.set_defaults(func=_cmd_doctor)
 
     p_test = sub.add_parser(
         "test-speech",
         help="Run a live TTS -> in-memory WAV -> STT (+ optional Pronunciation Assessment) round-trip.",
     )
-    p_test.add_argument("--cwd", type=str, default=None, help="Workspace path to test SFI compliance & speech routing.")
+    p_test.add_argument("--cwd", type=str, default=None, help="Workspace path to test speech routing.")
     p_test.add_argument("--text", type=str, default=None, help="Custom sentence to synthesize and recognize.")
     p_test.add_argument("--coach", action="store_true", help="Enable en-US Pronunciation Assessment scoring.")
     p_test.set_defaults(func=_cmd_test_speech)

@@ -11,12 +11,14 @@ MCP JSON-RPC framing. All bridge logging goes to stderr / ~/.codewhisper/logs/br
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import ctypes
 import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -43,6 +45,8 @@ HUB_LAUNCH_MUTEX_NAME = r"Local\CodeWhisperVoiceHubLaunchMutex"
 HUB_LAUNCH_TIMEOUT_SEC = 8.0
 HUB_HEALTH_POLL_INTERVAL_SEC = 0.25
 PROGRESS_INTERVAL_SEC = 5.0
+STANDBY_UNREGISTERED_POLL_SEC = 2.0
+STANDBY_REGISTERED_POLL_SEC = 5.0
 
 
 def _configure_logging() -> logging.Logger:
@@ -269,9 +273,18 @@ class BridgeClient:
         self.cwd: str = cwd or os.getcwd()
         self.pid: int = pid if pid is not None else os.getpid()
         self._cfg: CodeWhisperConfig | None = cfg
+        self._reg_lock = threading.Lock()
         self._registered_token: str | None = None
         self._registered_base_url: str | None = None
-        self._claude_session_id: str | None = os.environ.get("CLAUDE_SESSION_ID") or None
+        self._registered_enrolled: bool = False
+        self._claude_session_id: str | None = (
+            os.environ.get("CLAUDE_CODE_SESSION_ID")
+            or os.environ.get("CLAUDE_SESSION_ID")
+            or None
+        )
+        # Kept strictly in memory — NEVER written to disk or logged.
+        self._messaging_socket: str | None = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") or None
+        self._messaging_token: str | None = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN") or None
 
     def _get_config(self) -> CodeWhisperConfig:
         return self._cfg if self._cfg is not None else load_config()
@@ -283,19 +296,37 @@ class BridgeClient:
     def _auth_headers(token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
 
-    async def ensure_registered(self, *, force: bool = False) -> tuple[str, str]:
-        """Ensure Hub is running and this bridge session is registered (re-registers on Hub restart)."""
-        base_url, token = await self._ensure_hub_async()
-        if not force and self._registered_token == token and self._registered_base_url == base_url:
-            return base_url, token
-
-        req = RegisterSessionRequest(
+    def _build_register_request(self, *, enrolled_voice: bool) -> RegisterSessionRequest:
+        return RegisterSessionRequest(
             session_id=self.session_id,
             cwd=self.cwd,
             claude_session_id=self._claude_session_id,
             label_hint=Path(self.cwd).name or self.cwd,
             pid=self.pid,
+            enrolled_voice=enrolled_voice,
+            messaging_socket=self._messaging_socket,
+            messaging_token=self._messaging_token,
         )
+
+    async def ensure_registered(
+        self,
+        *,
+        force: bool = False,
+        enrolled_voice: bool = True,
+    ) -> tuple[str, str]:
+        """Ensure Hub is running and this bridge session is registered (re-registers on Hub restart)."""
+        base_url, token = await self._ensure_hub_async()
+        with self._reg_lock:
+            already_ok = (
+                not force
+                and self._registered_token == token
+                and self._registered_base_url == base_url
+                and (not enrolled_voice or self._registered_enrolled)
+            )
+        if already_ok:
+            return base_url, token
+
+        req = self._build_register_request(enrolled_voice=enrolled_voice)
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 f"{base_url}/sessions/register",
@@ -303,10 +334,88 @@ class BridgeClient:
                 headers=self._auth_headers(token),
             )
             resp.raise_for_status()
-        self._registered_token = token
-        self._registered_base_url = base_url
-        logger.info("Registered bridge session %s (cwd=%s) at %s", self.session_id, self.cwd, base_url)
+        with self._reg_lock:
+            self._registered_token = token
+            self._registered_base_url = base_url
+            if enrolled_voice:
+                self._registered_enrolled = True
+        logger.info(
+            "Registered bridge session %s (cwd=%s, enrolled_voice=%s) at %s",
+            self.session_id,
+            self.cwd,
+            enrolled_voice,
+            base_url,
+        )
         return base_url, token
+
+    def try_register_standby_sync(self) -> bool:
+        """Register as a standby session (`enrolled_voice=False`) ONLY if a Hub is already healthy.
+
+        Never spawns a new Hub, never writes to stdout, and never downgrades an already-enrolled session.
+        """
+        try:
+            cfg = self._get_config()
+            token = read_hub_token()
+            if not token:
+                return False
+
+            base_url, _ = _resolve_hub_endpoint(cfg)
+            with self._reg_lock:
+                if self._registered_token == token and self._registered_base_url == base_url:
+                    return True
+
+            if not _check_hub_healthy_sync(base_url, timeout_sec=0.5):
+                configured_url = f"http://127.0.0.1:{cfg.hub.port}"
+                if configured_url == base_url or not _check_hub_healthy_sync(configured_url, timeout_sec=0.5):
+                    return False
+                base_url = configured_url
+
+            req = self._build_register_request(enrolled_voice=False)
+            with httpx.Client(timeout=2.0) as client:
+                resp = client.post(
+                    f"{base_url}/sessions/register",
+                    json=req.model_dump(mode="json"),
+                    headers=self._auth_headers(token),
+                )
+                if resp.status_code != 200:
+                    return False
+
+            with self._reg_lock:
+                if self._registered_token != token or self._registered_base_url != base_url:
+                    self._registered_enrolled = False
+                self._registered_token = token
+                self._registered_base_url = base_url
+            logger.info(
+                "Registered standby bridge session %s (cwd=%s, has_pipe=%s) at %s",
+                self.session_id,
+                self.cwd,
+                bool(self._messaging_socket and self._messaging_token),
+                base_url,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Standby registration attempt skipped: %s", exc)
+            return False
+
+    def unregister_best_effort_sync(self, *, timeout_sec: float = 0.5) -> None:
+        """Best-effort synchronous unregister invoked at process exit so closed tabs don't linger."""
+        with self._reg_lock:
+            base_url = self._registered_base_url
+            token = self._registered_token
+            self._registered_token = None
+            self._registered_base_url = None
+            self._registered_enrolled = False
+        if not base_url or not token:
+            return
+        try:
+            with httpx.Client(timeout=timeout_sec) as client:
+                client.post(
+                    f"{base_url}/sessions/{self.session_id}/end",
+                    json={},
+                    headers=self._auth_headers(token),
+                )
+        except Exception:
+            pass
 
     async def _post_with_reregister(
         self,
@@ -331,7 +440,9 @@ class BridgeClient:
                         headers=self._auth_headers(token),
                     )
                     if resp.status_code == 401 and attempt == 0:
-                        self._registered_token = None
+                        with self._reg_lock:
+                            self._registered_token = None
+                            self._registered_enrolled = False
                         base_url, token = await self.ensure_registered(force=True)
                         continue
                     resp.raise_for_status()
@@ -340,7 +451,9 @@ class BridgeClient:
             except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
                 if attempt == 0:
                     logger.warning("Hub connection failed on %s (%s); attempting recovery", path, exc)
-                    self._registered_token = None
+                    with self._reg_lock:
+                        self._registered_token = None
+                        self._registered_enrolled = False
                     if register_first:
                         base_url, token = await self.ensure_registered(force=True)
                     else:
@@ -366,7 +479,9 @@ class BridgeClient:
                     return data if isinstance(data, dict) else {"result": data}
             except (httpx.ConnectError, httpx.RemoteProtocolError):
                 if attempt == 0:
-                    self._registered_token = None
+                    with self._reg_lock:
+                        self._registered_token = None
+                        self._registered_enrolled = False
                     base_url, token = await self._ensure_hub_async()
                     continue
                 raise
@@ -515,7 +630,10 @@ class BridgeClient:
                 timeout=10.0,
                 register_first=False,
             )
-            self._registered_token = None
+            with self._reg_lock:
+                self._registered_token = None
+                self._registered_base_url = None
+                self._registered_enrolled = False
             return res
         except Exception as exc:
             logger.error("voice_end failed: %s", exc)
@@ -596,6 +714,35 @@ async def voice_end() -> dict[str, Any]:
     return await _bridge.voice_end()
 
 
+def _start_standby_registration_thread(
+    bridge: BridgeClient,
+    *,
+    stop_event: threading.Event | None = None,
+    unregistered_poll_sec: float = STANDBY_UNREGISTERED_POLL_SEC,
+    registered_poll_sec: float = STANDBY_REGISTERED_POLL_SEC,
+) -> tuple[threading.Thread, threading.Event]:
+    """Start a background daemon thread that registers this MCP bridge as a standby session.
+
+    Never writes to stdout, never blocks MCP stdio `initialize`, and never spawns a new Hub.
+    """
+    stop_ev = stop_event or threading.Event()
+
+    def _loop() -> None:
+        while not stop_ev.is_set():
+            registered = bridge.try_register_standby_sync()
+            interval = registered_poll_sec if registered else unregistered_poll_sec
+            if stop_ev.wait(timeout=interval):
+                break
+
+    thread = threading.Thread(
+        target=_loop,
+        name="codewhisper-standby-register",
+        daemon=True,
+    )
+    thread.start()
+    return thread, stop_ev
+
+
 def main() -> None:
     """Entrypoint for `codewhisper-mcp` stdio MCP server."""
     logger.info(
@@ -604,7 +751,19 @@ def main() -> None:
         _bridge.pid,
         _bridge.cwd,
     )
-    mcp.run(transport="stdio")
+    stop_ev = threading.Event()
+    _start_standby_registration_thread(_bridge, stop_event=stop_ev)
+
+    def _on_exit() -> None:
+        stop_ev.set()
+        _bridge.unregister_best_effort_sync(timeout_sec=0.5)
+
+    atexit.register(_on_exit)
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        stop_ev.set()
+        _bridge.unregister_best_effort_sync(timeout_sec=0.5)
 
 
 if __name__ == "__main__":

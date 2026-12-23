@@ -73,7 +73,7 @@ async def test_summarizer_short_clean_text_skips_llm() -> None:
         return httpx.Response(200, json={"content": [{"type": "text", "text": "LLM output"}]})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    cfg = SummarizerSettings(base_url="http://127.0.0.1:23333/api/anthropic", model="gpt-5.6-sol-fast")
+    cfg = SummarizerSettings(base_url="http://127.0.0.1:23333/api/anthropic", model="claude-haiku-4-5")
     summarizer = SpokenSummarizer(cfg, http_client=client)
 
     result = await summarizer.summarize("Done! All tests passed cleanly. Ready for your next step.")
@@ -104,7 +104,7 @@ async def test_summarizer_calls_agent_maestro_for_long_or_code_text() -> None:
         )
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    cfg = SummarizerSettings(base_url="http://127.0.0.1:23333/api/anthropic", model="gpt-5.6-sol-fast")
+    cfg = SummarizerSettings(base_url="http://127.0.0.1:23333/api/anthropic", model="claude-haiku-4-5")
     summarizer = SpokenSummarizer(cfg, http_client=client)
 
     long_reply = "Here is the diff:\n```python\nx = 1\n```\n" + ("Detailed log line. " * 20)
@@ -125,7 +125,7 @@ async def test_summarizer_falls_back_immediately_on_timeout_or_http_error() -> N
     client = httpx.AsyncClient(transport=httpx.MockTransport(failing_handler))
     cfg = SummarizerSettings(
         base_url="http://127.0.0.1:23333/api/anthropic",
-        model="gpt-5.6-sol-fast",
+        model="claude-haiku-4-5",
         timeout_sec=0.5,
         max_spoken_chars=180,
     )

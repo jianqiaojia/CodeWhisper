@@ -53,32 +53,9 @@
   },
   "summarizer": {
     "base_url": "http://127.0.0.1:23333/api/anthropic",
-    "model": "gpt-5.6-sol-fast",
+    "model": "claude-haiku-4-5",
     "timeout_sec": 3.0,
     "max_spoken_chars": 420,
     "enabled": true
-  },
-  "compliance": {
-    "personal_azure_allowed_paths": [
-      "C:\\personal\\CodeWhisper"
-    ],
-    "corp_blocked_paths": [
-      "C:\\work\\corp-repo"
-    ],
-    "block_corporate_git_remotes": true,
-    "corp_remote_markers": [
-      "dev.azure.com/microsoft",
-      "dev.azure.com/msazure",
-      "dev.azure.com/mseng",
-      "ssh.dev.azure.com:v3/microsoft",
-      "ssh.dev.azure.com:v3/msazure",
-      "ssh.dev.azure.com:v3/mseng",
-      "ssh.dev.azure.com/v3/microsoft",
-      "ssh.dev.azure.com/v3/msazure",
-      "ssh.dev.azure.com/v3/mseng",
-      ".visualstudio.com",
-      "msazure.visualstudio.com",
-      "microsoft.visualstudio.com"
-    ]
   }
 }

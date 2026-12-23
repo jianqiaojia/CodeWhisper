@@ -1,4 +1,4 @@
-"""Zero-cloud SFI-safe local speech fallback provider (Windows SAPI5 via pyttsx3)."""
+"""Offline local speech fallback provider (Windows SAPI5 via pyttsx3)."""
 
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ logger = logging.getLogger(__name__)
 
 
 class LocalFallbackProvider(SpeechProvider):
-    """SFI-safe offline speech provider using Windows SAPI5 (pyttsx3) for TTS.
+    """Offline speech fallback provider using Windows SAPI5 (pyttsx3) for TTS.
 
-    Used automatically for corporate workspaces (default-deny SFI guard) and when
-    personal Azure Speech F0 hits quota limits (429) or is offline.
+    Used automatically when Azure Speech is unreachable, unconfigured, or hits
+    quota limits (429).
     """
 
     name: str = "local_fallback"
@@ -156,13 +156,13 @@ class LocalFallbackProvider(SpeechProvider):
         language: str = "auto",
         coach_mode: bool = False,
     ) -> RecognitionResult:
-        """Refuse cloud STT in local fallback mode with an explicit compliance message."""
+        """Report that local fallback does not provide offline STT when Azure Speech is unavailable."""
         _ = wav_bytes, language, coach_mode
         return RecognitionResult(
             status="unsupported",
             provider="local_fallback",
             error=(
-                "Personal Azure Speech is disabled for this workspace (SFI guard) "
-                "and no corporate/offline STT engine is configured."
+                "Azure Speech STT is currently unavailable and no offline local STT engine is configured. "
+                "Run `codewhisper doctor` to check Azure Speech connectivity."
             ),
         )

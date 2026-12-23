@@ -52,6 +52,18 @@ class RegisterSessionRequest(BaseModel):
     claude_session_id: str | None = None
     label_hint: str | None = None
     pid: int | None = None
+    enrolled_voice: bool = True
+    messaging_socket: str | None = None
+    messaging_token: str | None = None
+
+
+class StartVoiceRequest(BaseModel):
+    workspace_path: str = ""
+    workspace_name: str = ""
+    workspace_paths: list[str] = Field(default_factory=list)
+    workspace_names: list[str] = Field(default_factory=list)
+    tab_label: str = ""
+    prompt: str = "/voice"
 
 
 class SessionInfo(BaseModel):

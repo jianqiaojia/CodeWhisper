@@ -2,7 +2,7 @@
   "name": "codewhisper-voice",
   "displayName": "CodeWhisper Voice",
   "description": "Minimal VS Code companion for CodeWhisper V2 voice mode: one-click toggle on Claude Code panels, split-screen tab visibility, and multi-tab Follow-Focus.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "jianqiaojia",
   "license": "MIT",
   "engines": {
@@ -42,8 +42,8 @@
     "keybindings": [
       {
         "command": "codewhisper.toggleVoice",
-        "key": "ctrl+alt+v",
-        "mac": "cmd+alt+v"
+        "key": "alt+q",
+        "mac": "alt+q"
       }
     ],
     "menus": {

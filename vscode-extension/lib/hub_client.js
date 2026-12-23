@@ -14,6 +14,7 @@ const path = require("path");
 
 const DEFAULT_PORT = 8765;
 const DEFAULT_TIMEOUT_MS = 1200;
+const START_VOICE_TIMEOUT_MS = 3500;
 
 class HubClient {
   /**
@@ -81,11 +82,14 @@ class HubClient {
    * @param {"GET" | "POST"} method
    * @param {string} urlPath
    * @param {any} [body]
+   * @param {number} [timeoutMs]
    * @returns {Promise<{ ok: boolean, statusCode: number, data: any, error?: string }>}
    */
-  _requestOnce(method, urlPath, body) {
+  _requestOnce(method, urlPath, body, timeoutMs) {
     return new Promise((resolve) => {
       const payload = body !== undefined && body !== null ? JSON.stringify(body) : null;
+      const effectiveTimeoutMs =
+        typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : this._timeoutMs;
       const headers = {
         Host: `127.0.0.1:${this._port}`,
         Accept: "application/json",
@@ -113,7 +117,7 @@ class HubClient {
           path: urlPath,
           method,
           headers,
-          timeout: this._timeoutMs,
+          timeout: effectiveTimeoutMs,
         },
         (res) => {
           const chunks = [];
@@ -171,16 +175,18 @@ class HubClient {
    * @param {"GET" | "POST"} method
    * @param {string} urlPath
    * @param {any} [body]
+   * @param {{ timeoutMs?: number }} [options]
    * @returns {Promise<{ ok: boolean, statusCode: number, data: any, error?: string }>}
    */
-  async request(method, urlPath, body) {
+  async request(method, urlPath, body, options) {
     if (!this._loaded || !this._token) {
       this.reloadCredentials();
     }
 
+    const timeoutMs = options && typeof options.timeoutMs === "number" ? options.timeoutMs : undefined;
     const prevPort = this._port;
     const prevToken = this._token;
-    const first = await this._requestOnce(method, urlPath, body);
+    const first = await this._requestOnce(method, urlPath, body, timeoutMs);
 
     if (first.ok) {
       return first;
@@ -190,7 +196,7 @@ class HubClient {
       this.reloadCredentials();
       const credsChanged = this._port !== prevPort || this._token !== prevToken;
       if (credsChanged) {
-        return this._requestOnce(method, urlPath, body);
+        return this._requestOnce(method, urlPath, body, timeoutMs);
       }
     }
 
@@ -205,6 +211,12 @@ class HubClient {
     return this.request("POST", "/control/vscode-focus", payload);
   }
 
+  async postStartVoice(payload) {
+    return this.request("POST", "/control/start-voice", payload, {
+      timeoutMs: START_VOICE_TIMEOUT_MS,
+    });
+  }
+
   async postMute(muted) {
     return this.request("POST", "/control/mute", { muted: Boolean(muted) });
   }
@@ -217,5 +229,6 @@ class HubClient {
 module.exports = {
   DEFAULT_PORT,
   DEFAULT_TIMEOUT_MS,
+  START_VOICE_TIMEOUT_MS,
   HubClient,
 };

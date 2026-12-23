@@ -13,10 +13,11 @@ const {
   computeToggleAction,
   findWorkspaceSession,
   isClaudePanelTab,
+  isEnrolledVoiceSession,
   pickWorkspaceSessionState,
   sessionMatchesWorkspace,
 } = require("../lib/tab_state");
-const { HubClient } = require("../lib/hub_client");
+const { HubClient, START_VOICE_TIMEOUT_MS } = require("../lib/hub_client");
 
 function makeWebviewTab(label, viewType = "mainThreadWebview-claudeVSCodePanel") {
   return {
@@ -772,3 +773,131 @@ test("HubClient error paths: 401 unchanged token avoids duplicate retry, HTML 20
   assert.equal(res500.statusCode, 500);
   assert.equal(requestCount, 1);
 });
+
+test("standby sessions (enrolled_voice: false) are ignored across selection, UI, and toggle", () => {
+  const ws = { workspacePath: "C:\\Projects\\CodeWhisper", workspaceName: "CodeWhisper" };
+  const standbySession = {
+    session_id: "sess-standby",
+    cwd: "C:\\Projects\\CodeWhisper",
+    workspace_name: "CodeWhisper",
+    tab_label: "claude-voice",
+    state: "idle",
+    enrolled_voice: false,
+  };
+  const standbyParkedEdge = {
+    session_id: "sess-standby-parked",
+    cwd: "C:\\Projects\\CodeWhisper",
+    workspace_name: "CodeWhisper",
+    tab_label: "claude-voice",
+    state: "parked",
+    enrolled_voice: false,
+  };
+
+  assert.equal(isEnrolledVoiceSession(standbySession), false);
+  assert.equal(isEnrolledVoiceSession(standbyParkedEdge), false);
+  assert.equal(isEnrolledVoiceSession(null), false);
+  assert.equal(isEnrolledVoiceSession({ enrolled_voice: true }), true);
+  assert.equal(isEnrolledVoiceSession({ session_id: "legacy-no-field" }), true);
+
+  // Standby idle session alone -> hidden status bar, start_voice on toggle
+  const standbyStatus = {
+    muted: false,
+    paused: false,
+    active_session_id: "sess-standby",
+    sessions: [standbySession],
+  };
+  assert.equal(findWorkspaceSession(standbyStatus, ws, "claude-voice"), null);
+
+  const ui = pickWorkspaceSessionState(standbyStatus, ws, "claude-voice");
+  assert.equal(ui.showStatusBar, false);
+  assert.equal(ui.voiceActive, false);
+  assert.equal(ui.voicePaused, false);
+  assert.equal(ui.session, null);
+
+  assert.deepEqual(computeToggleAction(standbyStatus, ws, "claude-voice"), { action: "start_voice" });
+
+  // Even if Hub is muted or standby carries another state, enrolled_voice === false is strictly ignored
+  const mutedStandbyStatus = {
+    muted: true,
+    paused: true,
+    active_session_id: "sess-standby-parked",
+    sessions: [standbyParkedEdge],
+  };
+  assert.equal(findWorkspaceSession(mutedStandbyStatus, ws, "claude-voice"), null);
+  const mutedUi = pickWorkspaceSessionState(mutedStandbyStatus, ws, "claude-voice");
+  assert.equal(mutedUi.showStatusBar, false);
+  assert.equal(mutedUi.voiceActive, false);
+  assert.equal(mutedUi.voicePaused, false);
+  assert.deepEqual(computeToggleAction(mutedStandbyStatus, ws, "claude-voice"), { action: "start_voice" });
+});
+
+test("HubClient.postStartVoice posts exact wire payload, headers, and parses started response", async (t) => {
+  assert.equal(START_VOICE_TIMEOUT_MS, 3500);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codewhisper-start-voice-test-"));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const seenRequests = [];
+  let responseBody = { started: true, method: "messaging_pipe", session_id: "sess-1" };
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      seenRequests.push({
+        method: req.method,
+        url: req.url,
+        host: req.headers.host,
+        origin: req.headers.origin,
+        authorization: req.headers.authorization,
+        contentType: req.headers["content-type"],
+        body: bodyStr ? JSON.parse(bodyStr) : null,
+      });
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(responseBody));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const port = server.address().port;
+  fs.writeFileSync(path.join(tmpDir, "hub.json"), JSON.stringify({ port }), "utf8");
+  fs.writeFileSync(path.join(tmpDir, "hub.token"), "start-voice-secret\n", "utf8");
+
+  const client = new HubClient({ dataDir: tmpDir, timeoutMs: 1000 });
+  const payload = {
+    workspace_path: "C:\\Projects\\CodeWhisper",
+    workspace_name: "CodeWhisper",
+    workspace_paths: ["C:\\Projects\\CodeWhisper", "C:\\Projects\\Other"],
+    workspace_names: ["CodeWhisper", "Other"],
+    tab_label: "claude-voice",
+    prompt: "/voice",
+  };
+
+  const okRes = await client.postStartVoice(payload);
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.statusCode, 200);
+  assert.deepEqual(okRes.data, { started: true, method: "messaging_pipe", session_id: "sess-1" });
+
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].method, "POST");
+  assert.equal(seenRequests[0].url, "/control/start-voice");
+  assert.equal(seenRequests[0].host, `127.0.0.1:${port}`);
+  assert.equal(seenRequests[0].origin, undefined);
+  assert.equal(seenRequests[0].authorization, "Bearer start-voice-secret");
+  assert.equal(seenRequests[0].contentType, "application/json");
+  assert.deepEqual(seenRequests[0].body, payload);
+
+  // Also verify `{ started: false }` response parses cleanly
+  responseBody = { started: false, reason: "no_live_pipe" };
+  const missRes = await client.postStartVoice(payload);
+  assert.equal(missRes.ok, true);
+  assert.equal(missRes.statusCode, 200);
+  assert.deepEqual(missRes.data, { started: false, reason: "no_live_pipe" });
+});
+

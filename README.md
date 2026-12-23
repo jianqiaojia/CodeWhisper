@@ -8,50 +8,31 @@ Single-Hub multi-window voice companion for VS Code Claude Code — combining Fo
 
 ## Architecture / 架构概览
 
-```text
-+--------------------+    +--------------------+    +--------------------+
-| VS Code Window A   |    | VS Code Window B   |    | VS Code Window C   |
-| (Claude Code)      |    | (Claude Code)      |    | (Claude Code)      |
-|  - MCP stdio bridge|    |  - MCP stdio bridge|    |  - MCP stdio bridge|
-|  - Stop/Notify Hook|    |  - Stop/Notify Hook|    |  - Stop/Notify Hook|
-+---------+----------+    +---------+----------+    +---------+----------+
-          |                         |                         |
-          +------------+------------+------------+------------+
-                       | localhost HTTP (127.0.0.1 + Bearer token)
-                       v
-        +----------------------------------------------+
-        |       CodeWhisper Voice Hub (Single PID)     |
-        |----------------------------------------------|
-        | - Named-Mutex Auto-Launch (no multi-spawn)   |
-        | - Win32 Follow-Focus Watcher (120ms poll)    |
-        | - Multi-Window State Machine & Interruption  |
-        | - Floating Overlay HUD (Always-on-top, Pin)  |
-        | - SFI Workspace Compliance Guard (Default    |
-        |   Deny + Corp Path & Git Remote Blocking)    |
-        | - Spoken Summarizer (local Agent Maestro)    |
-        +----------------------+-----------------------+
-                               |
-                +--------------+--------------+
-                |                             |
-                v                             v
-    +-----------------------+     +------------------------+
-    | Azure AI Speech F0    |     | Local Fallback         |
-    | (Allowlisted Personal |     | (Corporate / Unlisted  |
-    |  Workspaces Only)     |     |  Workspaces - Offline) |
-    | - Neural TTS (PCM)    |     | - pyttsx3 local TTS    |
-    | - Bilingual STT       |     | - Zero external audio  |
-    | - Pronunciation Score |     |   upload               |
-    +-----------+-----------+     +-----------+------------+
-                |                             |
-                +--------------+--------------+
-                               |
-                               v
-        +----------------------------------------------+
-        | PCM-Owned Audio I/O (sounddevice, 16kHz PCM) |
-        | - <50ms Chunked Playback Interruption        |
-        | - RMS Energy VAD + Pre-roll Capture          |
-        | - Automatic PortAudio Recovery on RDP Reset  |
-        +----------------------------------------------+
+See [docs/architecture.md](docs/architecture.md) for the full set of Mermaid diagrams (system topology, one-click named-pipe sequence, 180s multi-window state machine, and `auto` echo-adaptive barge-in flow).
+
+```mermaid
+flowchart TB
+    subgraph VSC["VS Code (Multi-Window / Multi-Tab)"]
+        EXT["Companion Extension<br/>jianqiaojia.codewhisper-voice<br/>Single 🎙 button + Alt+Q + Tab Visibility"]
+        CLAUDE["Claude Code Tabs (claude.exe)<br/>+ codewhisper-mcp.exe (Standby Pipe)<br/>+ codewhisper-hook.exe (Stop/Notify)"]
+    end
+
+    subgraph HUB["CodeWhisper Voice Hub (127.0.0.1:8765, Single PID)"]
+        SM["State Machine & Follow-Focus Arbiter<br/>180s Unified Pause · Multi-Tab · Pipe Start"]
+        SUM["Spoken Summarizer<br/>(Local Agent Maestro)"]
+        AUDIO["PCM-Owned Audio I/O (16kHz)<br/>30ms Interrupt · Auto Echo Barge-In · RDP Recovery"]
+    end
+
+    AZ["Azure AI Speech F0<br/>Neural TTS · Bilingual STT · Coach PA"]
+    FB["LocalFallbackProvider<br/>Windows SAPI5 (Runtime Fallback Only)"]
+
+    EXT -->|POST /control/vscode-focus & /start-voice| SM
+    CLAUDE -->|MCP HTTP + Bearer| SM
+    SM -.->|Named Pipe /voice Inject| CLAUDE
+    SM --> SUM
+    SM --> AZ
+    SM -.->|On Azure Error| FB
+    AZ & FB --> AUDIO
 ```
 
 ---
@@ -67,10 +48,11 @@ uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
 
 ### 2. Configure `~/.codewhisper/config.json`
 
-Copy `config.example.json` to `~/.codewhisper/config.json` and fill in your personal Azure Speech F0 settings and `compliance.personal_azure_allowed_paths`.
+Copy `config.example.json` to `~/.codewhisper/config.json` and fill in your Azure Speech F0 settings.
 
 - Secrets and subscription IDs stay strictly in `~/.codewhisper/config.json` (never committed to git).
 - At Hub startup, Azure keys are fetched asynchronously via your isolated `AZURE_CONFIG_DIR` (or `AZURE_SPEECH_KEY` env var), kept strictly in memory, and exchanged for short-lived 10-minute STS tokens refreshed every 8 minutes.
+- All workspaces use Azure Speech directly with no directory restrictions, automatically falling back to offline local SAPI5 (`pyttsx3`) TTS if Azure is unreachable or unconfigured.
 
 ### 3. Wire into Claude Code (MCP + Hooks + Permissions)
 
@@ -91,15 +73,15 @@ Build and install the zero-dependency companion extension (`vscode-extension/` �
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.0.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.1.vsix --force
 ```
 
 ### 5. Verify your environment
 
 ```bash
 codewhisper doctor
-codewhisper test-speech --cwd /path/to/allowed/workspace
-codewhisper test-speech --cwd /path/to/allowed/workspace --coach
+codewhisper test-speech
+codewhisper test-speech --coach
 ```
 
 ---
@@ -139,7 +121,7 @@ When you click from Window A to Window B, the Focus Watcher transitions Window A
 Additional multi-window safeguards:
 - Parses dirty (`● `), multi-root (` (Workspace)`), Remote (` [SSH: ...]`, ` [WSL: ...]`), Insiders, and `[Administrator]` VS Code window titles.
 - Disambiguates multiple tabs sharing the same folder via `Folder#1` / `Folder#2` labels, per-bridge `session_id`, and companion/overlay Pin control.
-- **Unified 3-minute pause-on-interrupt (`hub.default_park_lease_sec: 180.0`):** Switching tabs/windows, losing VS Code focus, covering the Claude panel, or toggling manual pause (`🎙` / `Ctrl+Alt+V`) all park cleanly for up to 180 seconds (backed by `MCP_TOOL_TIMEOUT=300000`) and resume automatically when you return. Once the lease expires, `voice_converse` returns a non-error `{"status": "parked_timeout"}` (or `{"status": "muted"}` when manually paused) cleanly before Claude Code's MCP timeout fires.
+- **Unified 3-minute pause-on-interrupt (`hub.default_park_lease_sec: 180.0`):** Switching tabs/windows, losing VS Code focus, covering the Claude panel, or toggling manual pause (`🎙` / `Alt+Q`) all park cleanly for up to 180 seconds (backed by `MCP_TOOL_TIMEOUT=300000`) and resume automatically when you return. Once the lease expires, `voice_converse` returns a non-error `{"status": "parked_timeout"}` (or `{"status": "muted"}` when manually paused) cleanly before Claude Code's MCP timeout fires.
 
 ### Adaptive Echo-Aware Voice Barge-In / 自适应回声感知语音打断
 
@@ -151,32 +133,28 @@ Additional multi-window safeguards:
 
 ### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`) / 极简 VS Code 伴侣插件
 
-- **Single `🎙` toggle button:** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars, plus keyboard shortcut `Ctrl+Alt+V` (`Cmd+Alt+V` on macOS), switching dynamically across idle, active, and paused states.
+- **Single `🎙` toggle button:** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars, plus left-hand 2-key shortcut `Alt+Q`, switching dynamically across idle, active, and paused states.
 - **Active-only Status Bar:** Shows a single right-hand Status Bar indicator only while voice mode is active or paused in the current workspace; stays completely hidden when idle or when the Hub is offline.
 - **Split-screen visibility & multi-tab Follow-Focus:** Reports exact VS Code window focus, visible Claude panels, and active Claude tab labels to `POST /control/vscode-focus`. Side-by-side layouts (`left code + right Claude`) keep listening seamlessly, while switching to another tab that covers Claude pauses immediately (and suppresses the legacy floating tkinter overlay while connected).
 - **Offline packaging & install:** Zero npm/`vsce` dependencies — package and install via:
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.0.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.1.vsix --force
 ```
 
 ---
 
-## SFI Corporate Workspace Compliance Guard / 企业工作区合规隔离
+## Speech Routing & Localhost Hub Security / 语音路由与本地安全
 
-Personal Azure Speech F0 is **default-deny** and strictly isolated from corporate repositories:
-
-1. **Hard Denylist First (`compliance.corp_blocked_paths`):** Always wins, even if an allowlist overlaps. All paths are canonicalized with `os.path.realpath()` (resolving symlinks/junctions) and `os.path.normcase()`.
-2. **Corporate Git Remote Detection (`block_corporate_git_remotes`):** Walks up to `.git/config` (including worktree/submodule pointers) and blocks workspaces pointing at corporate remotes (`dev.azure.com/microsoft`, `dev.azure.com/msazure`, `.visualstudio.com`, etc.).
-3. **Explicit Allowlist (`personal_azure_allowed_paths`):** Empty by default in code; only workspaces you explicitly add in `~/.codewhisper/config.json` (and that pass rules 1 & 2) route to `azure_personal_f0`.
-4. **Safe Fallback:** Any blocked or unlisted workspace automatically routes to `local_fallback` (offline `pyttsx3` TTS, zero audio uploaded to external cloud endpoints).
+All workspaces use the configured Azure AI Speech provider directly (no directory whitelist or blacklist restrictions). If Azure Speech is unreachable, unconfigured, or encounters a runtime/quota error, the Hub automatically falls back to `local_fallback` (offline `pyttsx3` / SAPI5 TTS).
 
 ### Localhost Hub Security
 
 - Listens strictly on `127.0.0.1` with no CORS headers.
 - Requires a per-user 32-byte random Bearer token stored in `~/.codewhisper/hub.token` with user-only ACLs (`icacls` on Windows, `0600` on POSIX).
 - Validates strict `Host` headers and rejects browser `Origin` headers. Only `GET /health` is unauthenticated (`{"status": "ok", "version": "2.0.0"}`).
+- Native one-click `/voice` start (`POST /control/start-voice`) keeps Claude Code messaging pipe credentials strictly in Hub memory (never returned in `GET /status` or logged) and validates named-pipe paths with a strict regex before writing.
 
 ---
 
@@ -187,14 +165,14 @@ Azure AI Speech Free tier (`F0`) provides **5 hours/month STT** and **0.5 millio
 1. Provision a Speech (`SpeechServices`) account on SKU `F0` in your personal Azure subscription (e.g., `eastus2`) using an isolated CLI config directory (`AZURE_CONFIG_DIR`).
 2. Populate `~/.codewhisper/config.json` -> `azure` (`region`, `resource_group`, `account_name`, `subscription_id`, `azure_config_dir`).
 3. Keep `sku: "F0"` — the Hub serializes F0 requests through a single semaphore with automatic 429 backoff and `local_fallback` degradation if quota is exhausted.
-4. Run `codewhisper test-speech --cwd <allowed-path> --coach` to verify end-to-end TTS -> in-memory WAV -> STT + Pronunciation Assessment without needing a live microphone.
+4. Run `codewhisper test-speech --coach` to verify end-to-end TTS -> in-memory WAV -> STT + Pronunciation Assessment without needing a live microphone.
 
 ---
 
 ## CLI & Troubleshooting / 常用命令与排错
 
 ```bash
-codewhisper doctor                          # Full diagnostic check (deps, audio, compliance, Azure, Maestro, Hub)
+codewhisper doctor                          # Full diagnostic check (deps, audio, Azure, Maestro, Hub)
 codewhisper start-hub                       # Run Voice Hub in foreground (with overlay)
 codewhisper start-hub --background          # Run Voice Hub detached in background
 codewhisper start-hub --no-overlay          # Run without floating tkinter HUD
@@ -207,6 +185,6 @@ codewhisper install-claude --dry-run        # Preview Claude Code MCP + Hook con
 ### Common Checks (`codewhisper doctor`)
 
 - **No audio devices / RDP disconnect:** Reconnect RDP with local audio playback & recording enabled. CodeWhisper automatically re-initializes PortAudio on `PortAudioError`.
-- **Workspace uses `local_fallback` instead of Azure:** Check `codewhisper doctor` compliance output; ensure the canonical path is in `personal_azure_allowed_paths`, not under `corp_blocked_paths`, and has no corporate git remote.
+- **Azure falls back to `local_fallback`:** Run `codewhisper doctor` to verify Azure Speech credentials (`AZURE_SPEECH_KEY` or `azure` settings in `~/.codewhisper/config.json`) and network reachability.
 - **Stop hook silence on normal chats:** By design, `hub.speak_on_stop_all_sessions` defaults to `false` so only sessions enrolled via voice tools trigger spoken Stop summaries. Hooks always exit `0` with empty stdout and skip in `<5ms` when the Hub is stopped.
 - **Bridge logs:** Inspect `~/.codewhisper/logs/bridge.log` (the MCP bridge never prints to `stdout`).

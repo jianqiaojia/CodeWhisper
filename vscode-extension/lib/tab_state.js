@@ -254,6 +254,21 @@ function sessionMatchesWorkspace(session, workspace) {
 }
 
 /**
+ * Return true iff a Hub session is actively enrolled in voice mode.
+ * Standby sessions auto-registered at MCP startup carry `enrolled_voice: false`
+ * and must always be ignored by workspace session selection and UI state helpers.
+ *
+ * @param {any} session
+ * @returns {boolean}
+ */
+function isEnrolledVoiceSession(session) {
+  if (!session || typeof session !== "object") {
+    return false;
+  }
+  return session.enrolled_voice !== false;
+}
+
+/**
  * Pick the highest-priority enrolled session for the current workspace.
  * Priority:
  *  1. Matching `tab_label` == `activeClaudeTabLabel` (if non-empty)
@@ -281,7 +296,7 @@ function findWorkspaceSession(status, workspace, activeClaudeTabLabel = "") {
     return null;
   }
   const enrolled = status.sessions.filter(
-    (s) => s && s.enrolled_voice !== false && sessionMatchesWorkspace(s, workspace)
+    (s) => isEnrolledVoiceSession(s) && sessionMatchesWorkspace(s, workspace)
   );
   if (enrolled.length === 0) {
     return null;
@@ -486,6 +501,7 @@ module.exports = {
   normalizePath,
   normalizeLabel,
   isClaudePanelTab,
+  isEnrolledVoiceSession,
   computeClaudeTabSnapshot,
   buildVSCodeFocusPayload,
   sessionMatchesWorkspace,

@@ -11,8 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from codewhisper import __version__
-from codewhisper.config import AudioSettings, CodeWhisperConfig, ComplianceSettings, HubSettings, SummarizerSettings
+from codewhisper.config import AudioSettings, CodeWhisperConfig, HubSettings, SummarizerSettings
 from codewhisper.hub import server as hub_server
+from codewhisper.hub import state_machine as sm_mod
 from codewhisper.hub.server import _build_allowed_hosts, _get_kernel32, create_app, main as hub_main
 from codewhisper.hub.state_machine import VoiceHubEngine
 from codewhisper.models import RecognitionResult
@@ -57,10 +58,6 @@ def _make_client(token: str = "test-secret-token-123", port: int = 8765) -> tupl
         hub=HubSettings(port=port, enable_overlay=False),
         audio=AudioSettings(play_chimes=False),
         summarizer=SummarizerSettings(enabled=False),
-        compliance=ComplianceSettings(
-            personal_azure_allowed_paths=[r"C:\Personal\CodeWhisper", r"C:\Personal\F"],
-            block_corporate_git_remotes=False,
-        ),
     )
     engine = VoiceHubEngine(
         cfg,
@@ -584,3 +581,206 @@ def test_resolve_hub_mutex_name_default_data_dir_and_explicit_override(
 
     monkeypatch.setenv("CODEWHISPER_HUB_MUTEX_NAME", r"Local\CustomCodeWhisperMutex")
     assert hub_server._resolve_hub_mutex_name() == r"Local\CustomCodeWhisperMutex"
+
+
+def test_control_start_voice_endpoint_security_pipe_injection_and_no_secret_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = "tok-start-voice-api"
+    client, engine, _flag = _make_client(token=token)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # 1. Requires Bearer auth and rejects Origin
+    assert (
+        client.post(
+            "/control/start-voice",
+            json={"workspace_path": r"C:\Personal\CodeWhisper"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/control/start-voice",
+            headers={**auth, "Origin": "https://evil.example"},
+            json={"workspace_path": r"C:\Personal\CodeWhisper"},
+        ).status_code
+        == 403
+    )
+
+    # 2. Register standby session with valid pipe + secret token
+    pipe_path = r"\\.\pipe\LOCAL\cc-msg-abcdef0123456789abcdef0123456789"
+    pipe_token = "secret-pipe-token-do-not-leak"
+    reg = client.post(
+        "/sessions/register",
+        headers=auth,
+        json={
+            "session_id": "standby-api-1",
+            "cwd": r"C:\Personal\CodeWhisper",
+            "enrolled_voice": False,
+            "messaging_socket": pipe_path,
+            "messaging_token": pipe_token,
+        },
+    )
+    assert reg.status_code == 200
+    assert reg.json()["enrolled_voice"] is False
+    assert pipe_token not in reg.text
+    assert pipe_path not in reg.text
+
+    # Also register an invalid path traversal pipe — must be rejected
+    reg_evil = client.post(
+        "/sessions/register",
+        headers=auth,
+        json={
+            "session_id": "standby-evil",
+            "cwd": r"C:\Personal\EvilOnly",
+            "enrolled_voice": False,
+            "messaging_socket": r"C:\Windows\Temp\evil.txt",
+            "messaging_token": "evil-token",
+        },
+    )
+    assert reg_evil.status_code == 200
+
+    # GET /status never exposes messaging_socket or messaging_token and active_session_id stays None
+    st_resp = client.get("/status", headers=auth)
+    assert st_resp.status_code == 200
+    assert pipe_token not in st_resp.text
+    assert pipe_path not in st_resp.text
+    assert st_resp.json()["active_session_id"] is None
+
+    # Starting voice on EvilOnly fails cleanly because invalid pipe was ignored
+    r_evil = client.post(
+        "/control/start-voice",
+        headers=auth,
+        json={"workspace_path": r"C:\Personal\EvilOnly"},
+    )
+    assert r_evil.status_code == 200
+    assert r_evil.json()["started"] is False
+    assert r_evil.json()["method"] == "none"
+
+    # 3. Verify _inject_claude_pipe_message writes exact auth + user JSON lines
+    written_payloads: list[tuple[str, bytes]] = []
+
+    class _FakePipe:
+        def __init__(self, path: str) -> None:
+            self._path = path
+
+        def __enter__(self) -> _FakePipe:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def write(self, data: bytes) -> int:
+            written_payloads.append((self._path, data))
+            return len(data)
+
+    import builtins
+    import json
+
+    real_open = builtins.open
+
+    def _patched_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if file == pipe_path and "wb" in mode:
+            return _FakePipe(str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    waited_pipes: list[tuple[str, int]] = []
+    if sm_mod.os.name == "nt":
+        monkeypatch.setattr(
+            sm_mod,
+            "_wait_windows_named_pipe",
+            lambda p, ms: waited_pipes.append((p, ms)),
+        )
+        monkeypatch.setattr(builtins, "open", _patched_open)
+    else:
+        monkeypatch.setattr(
+            sm_mod,
+            "_inject_claude_pipe_message",
+            lambda p, t, pr, timeout_ms=800: written_payloads.append(
+                (
+                    p,
+                    (
+                        json.dumps({"type": "auth", "token": t}, separators=(",", ":"))
+                        + "\n"
+                        + json.dumps({"type": "user", "message": {"role": "user", "content": pr}}, separators=(",", ":"))
+                        + "\n"
+                    ).encode("utf-8"),
+                )
+            ),
+        )
+
+    r_start = client.post(
+        "/control/start-voice",
+        headers=auth,
+        json={
+            "workspace_path": r"C:\Personal\CodeWhisper",
+            "tab_label": "Voice Tab",
+            "prompt": "/voice",
+        },
+    )
+    assert r_start.status_code == 200
+    body = r_start.json()
+    assert body["started"] is True
+    assert body["method"] == "messaging_pipe"
+    assert body["session_id"] == "standby-api-1"
+    assert body["label"] == "CodeWhisper"
+
+    if sm_mod.os.name == "nt":
+        assert waited_pipes == [(pipe_path, 800)]
+    assert len(written_payloads) == 1
+    written_path, raw_bytes = written_payloads[0]
+    assert written_path == pipe_path
+    lines = [json.loads(line) for line in raw_bytes.decode("utf-8").splitlines()]
+    assert lines == [
+        {"type": "auth", "token": pipe_token},
+        {"type": "user", "message": {"role": "user", "content": "/voice"}},
+    ]
+    assert engine.sessions["standby-api-1"].enrolled_voice is True
+    assert engine.active_session_id == "standby-api-1"
+    assert engine.sessions["standby-api-1"].tab_label == "Voice Tab"
+
+
+def test_control_start_voice_empty_workspace_rejected_and_token_control_chars_blocked() -> None:
+    token = "tok-start-voice-guards"
+    client, engine, _flag = _make_client(token=token)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    pipe_path = r"\\.\pipe\LOCAL\cc-msg-aaaa1111bbbb2222cccc3333dddd4444"
+    client.post(
+        "/sessions/register",
+        headers=auth,
+        json={
+            "session_id": "standby-other-ws",
+            "cwd": r"C:\Personal\OtherWorkspace",
+            "enrolled_voice": False,
+            "messaging_socket": pipe_path,
+            "messaging_token": "clean-secret-token",
+        },
+    )
+
+    # Empty workspace payload with no tab_label must fail immediately without touching unrelated workspaces
+    r_empty = client.post("/control/start-voice", headers=auth, json={})
+    assert r_empty.status_code == 200
+    assert r_empty.json() == {
+        "started": False,
+        "method": "none",
+        "reason": "No workspace specified",
+    }
+    assert engine.sessions["standby-other-ws"].enrolled_voice is False
+    assert engine.active_session_id is None
+
+    # Token containing CR/LF control characters is rejected during registration
+    client.post(
+        "/sessions/register",
+        headers=auth,
+        json={
+            "session_id": "standby-bad-tok",
+            "cwd": r"C:\Personal\BadTokRepo",
+            "enrolled_voice": False,
+            "messaging_socket": pipe_path,
+            "messaging_token": "tok-with\r\ninjection",
+        },
+    )
+    assert engine._runtimes["standby-bad-tok"].messaging_socket is None
+    assert engine._runtimes["standby-bad-tok"].messaging_token is None
+

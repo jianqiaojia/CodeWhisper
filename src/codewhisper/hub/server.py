@@ -40,6 +40,7 @@ from codewhisper.models import (
     RegisterSessionRequest,
     SessionInfo,
     SpeakRequest,
+    StartVoiceRequest,
     StopHookRequest,
     VSCodeFocusRequest,
 )
@@ -302,6 +303,10 @@ def create_app(
     async def control_follow_focus(req: FollowFocusControlRequest) -> dict[str, Any]:
         enabled = engine.set_follow_focus(req.enabled)
         return {"follow_focus": enabled}
+
+    @app.post("/control/start-voice")
+    async def control_start_voice(req: StartVoiceRequest) -> dict[str, Any]:
+        return await engine.start_voice_in_session(req)
 
     @app.post("/control/shutdown")
     async def control_shutdown() -> dict[str, Any]:

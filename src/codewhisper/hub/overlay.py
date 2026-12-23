@@ -163,9 +163,30 @@ class VoiceHubOverlay:
         self._dispatch_to_loop(self._engine.set_follow_focus, not current)
 
     @staticmethod
+    def _enrolled_sessions(status: HubStatusResponse) -> list[Any]:
+        """Return only voice-enrolled sessions so standby tabs do not clutter the overlay."""
+        return [s for s in status.sessions if s.enrolled_voice]
+
+    @classmethod
+    def _build_pills_signature(
+        cls,
+        status: HubStatusResponse,
+    ) -> tuple[tuple[str, str, bool, bool, str], ...]:
+        return tuple(
+            (
+                s.session_id,
+                s.label,
+                s.session_id == status.active_session_id,
+                s.session_id == status.pinned_session_id,
+                s.state.value,
+            )
+            for s in cls._enrolled_sessions(status)
+        )
+
+    @staticmethod
     def _format_status_text(status: HubStatusResponse) -> str:
         active_sess = next(
-            (s for s in status.sessions if s.session_id == status.active_session_id),
+            (s for s in status.sessions if s.enrolled_voice and s.session_id == status.active_session_id),
             None,
         )
         if status.muted:
@@ -323,9 +344,10 @@ class VoiceHubOverlay:
                     self._sync_companion_visibility(root, status.overlay_suppressed)
                     status_var.set(self._format_status_text(status))
 
+                    enrolled = self._enrolled_sessions(status)
                     parked_labels = [
                         s.label
-                        for s in status.sessions
+                        for s in enrolled
                         if s.state == SessionState.PARKED and s.session_id != status.active_session_id
                     ]
                     waiting_var.set(f"| Waiting: {', '.join(parked_labels)}" if parked_labels else "")
@@ -340,21 +362,12 @@ class VoiceHubOverlay:
                     else:
                         follow_btn.configure(text="Follow: OFF", bg=pill_bg, fg=fg)
 
-                    sig = tuple(
-                        (
-                            s.session_id,
-                            s.label,
-                            s.session_id == status.active_session_id,
-                            s.session_id == status.pinned_session_id,
-                            s.state.value,
-                        )
-                        for s in status.sessions
-                    )
+                    sig = self._build_pills_signature(status)
                     if sig != self._pills_signature:
                         self._pills_signature = sig
                         for child in pills_frame.winfo_children():
                             child.destroy()
-                        for sess in status.sessions:
+                        for sess in enrolled:
                             is_active = sess.session_id == status.active_session_id
                             is_pinned = sess.session_id == status.pinned_session_id
                             pill_text = f"*{sess.label}" if is_pinned else sess.label

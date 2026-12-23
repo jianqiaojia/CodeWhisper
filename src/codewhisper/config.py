@@ -1,4 +1,4 @@
-"""Configuration, runtime paths, token storage, and SFI compliance path guard."""
+"""Configuration, runtime paths, and token storage."""
 
 from __future__ import annotations
 
@@ -6,13 +6,12 @@ import csv
 import json
 import logging
 import os
-import re
 import secrets
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from codewhisper.models import ComplianceDecision, SpeechProviderKind
 
@@ -31,21 +30,6 @@ DEFAULT_VOICE_POOL: list[str] = [
     "en-US-EmmaMultilingualNeural",
     "zh-CN-XiaoxiaoNeural",
     "zh-CN-YunxiNeural",
-]
-
-DEFAULT_CORP_REMOTE_MARKERS: list[str] = [
-    "dev.azure.com/microsoft",
-    "dev.azure.com/msazure",
-    "dev.azure.com/mseng",
-    "ssh.dev.azure.com:v3/microsoft",
-    "ssh.dev.azure.com:v3/msazure",
-    "ssh.dev.azure.com:v3/mseng",
-    "ssh.dev.azure.com/v3/microsoft",
-    "ssh.dev.azure.com/v3/msazure",
-    "ssh.dev.azure.com/v3/mseng",
-    ".visualstudio.com",
-    "msazure.visualstudio.com",
-    "microsoft.visualstudio.com",
 ]
 
 
@@ -83,19 +67,15 @@ class AudioSettings(BaseModel):
 
 class SummarizerSettings(BaseModel):
     base_url: str = "http://127.0.0.1:23333/api/anthropic"
-    model: str = "gpt-5.6-sol-fast"
+    model: str = "claude-haiku-4-5"
     timeout_sec: float = 3.0
     max_spoken_chars: int = 420
     enabled: bool = True
 
 
 class ComplianceSettings(BaseModel):
-    # Default-deny: personal Azure Speech is ONLY used when cwd matches personal_azure_allowed_paths
-    # AND does not match corp_blocked_paths AND does not have a corporate git remote.
-    personal_azure_allowed_paths: list[str] = Field(default_factory=list)
-    corp_blocked_paths: list[str] = Field(default_factory=list)
-    block_corporate_git_remotes: bool = True
-    corp_remote_markers: list[str] = Field(default_factory=lambda: list(DEFAULT_CORP_REMOTE_MARKERS))
+    # Kept empty with extra="ignore" so legacy config.json files with old compliance keys load cleanly.
+    model_config = ConfigDict(extra="ignore")
 
 
 class HubSettings(BaseModel):
@@ -281,7 +261,7 @@ def save_config(cfg: CodeWhisperConfig, path: Path | None = None) -> Path:
 
 
 def _canonical_path(raw_path: str) -> Path:
-    """Resolve symlinks/junctions and normalize case for safe path prefix checks."""
+    """Resolve symlinks/junctions and normalize case for path normalization."""
     expanded = os.path.expandvars(os.path.expanduser(raw_path.strip()))
     try:
         resolved = os.path.realpath(expanded)
@@ -290,113 +270,20 @@ def _canonical_path(raw_path: str) -> Path:
     return Path(os.path.normcase(resolved))
 
 
-def _is_same_or_subpath(child: Path, parent: Path) -> bool:
-    try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
-        return False
+def evaluate_workspace_compliance(
+    cwd: str,
+    compliance: ComplianceSettings | None = None,
+) -> ComplianceDecision:
+    """All workspaces are permitted to use Azure Speech (no directory restrictions).
 
-
-def _find_corporate_git_remote(cwd_path: Path, markers: list[str]) -> str | None:
-    """Walk all the way up from cwd_path checking every ancestor .git/config for corp markers."""
-    current = cwd_path
-    while True:
-        git_entry = current / ".git"
-        git_config: Path | None = None
-        if git_entry.is_dir():
-            git_config = git_entry / "config"
-        elif git_entry.is_file():
-            # Worktree or submodule .git pointer file: `gitdir: <path>`
-            try:
-                line = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
-                if line.lower().startswith("gitdir:"):
-                    target = Path(line.split(":", 1)[1].strip())
-                    if not target.is_absolute():
-                        target = (current / target).resolve()
-                    if (target / "config").is_file():
-                        git_config = target / "config"
-                    elif (target.parent.parent / "config").is_file():
-                        git_config = target.parent.parent / "config"
-            except OSError:
-                pass
-        if git_config and git_config.is_file():
-            try:
-                content = git_config.read_text(encoding="utf-8", errors="ignore")
-                for match in re.finditer(r"^\s*url\s*=\s*(.+)$", content, re.MULTILINE):
-                    url = match.group(1).strip().lower()
-                    url_normalized = url.replace("ssh.dev.azure.com:v3/", "ssh.dev.azure.com/v3/")
-                    for marker in markers:
-                        m = marker.lower()
-                        m_normalized = m.replace("ssh.dev.azure.com:v3/", "ssh.dev.azure.com/v3/")
-                        if m in url or m_normalized in url_normalized:
-                            return f"corporate git remote matched ({marker})"
-            except OSError:
-                pass
-        if current.parent == current:
-            break
-        current = current.parent
-    return None
-
-
-def evaluate_workspace_compliance(cwd: str, compliance: ComplianceSettings) -> ComplianceDecision:
-    """Determine whether `cwd` is permitted to use the personal Azure Speech F0 subscription.
-
-    Security posture:
-    1. Hard denylist (`corp_blocked_paths`) ALWAYS wins.
-    2. Corporate git remote detection (`dev.azure.com/microsoft`, `visualstudio.com`, etc.) ALWAYS wins.
-    3. Default-deny: `cwd` MUST match `personal_azure_allowed_paths` to use personal Azure.
-    Otherwise route safely to `local_fallback`.
+    Runtime errors or unconfigured Azure credentials still fall back cleanly to
+    `LocalFallbackProvider` inside `VoiceHubEngine`.
     """
-    if not cwd or not cwd.strip():
-        return ComplianceDecision(
-            allowed_personal_azure=False,
-            provider=SpeechProviderKind.LOCAL_FALLBACK,
-            reason="Empty cwd: default-deny personal Azure (SFI guard)",
-            canonical_cwd="",
-        )
-
-    canon_cwd = _canonical_path(cwd)
-    canon_str = str(canon_cwd)
-
-    # 1. Hard denylist checked first
-    for blocked in compliance.corp_blocked_paths:
-        if not blocked.strip():
-            continue
-        if _is_same_or_subpath(canon_cwd, _canonical_path(blocked)):
-            return ComplianceDecision(
-                allowed_personal_azure=False,
-                provider=SpeechProviderKind.LOCAL_FALLBACK,
-                reason=f"Blocked corporate path ({blocked}) — routed to local_fallback (SFI guard)",
-                canonical_cwd=canon_str,
-            )
-
-    # 2. Corporate git remote detection
-    if compliance.block_corporate_git_remotes:
-        corp_remote = _find_corporate_git_remote(canon_cwd, compliance.corp_remote_markers)
-        if corp_remote:
-            return ComplianceDecision(
-                allowed_personal_azure=False,
-                provider=SpeechProviderKind.LOCAL_FALLBACK,
-                reason=f"Blocked by {corp_remote} — routed to local_fallback (SFI guard)",
-                canonical_cwd=canon_str,
-            )
-
-    # 3. Default-deny allowlist check
-    for allowed in compliance.personal_azure_allowed_paths:
-        if not allowed.strip():
-            continue
-        if _is_same_or_subpath(canon_cwd, _canonical_path(allowed)):
-            return ComplianceDecision(
-                allowed_personal_azure=True,
-                provider=SpeechProviderKind.AZURE_PERSONAL_F0,
-                reason=f"Allowed personal workspace ({allowed})",
-                canonical_cwd=canon_str,
-            )
-
+    _ = compliance
+    canon_str = str(_canonical_path(cwd)) if (cwd and cwd.strip()) else ""
     return ComplianceDecision(
-        allowed_personal_azure=False,
-        provider=SpeechProviderKind.LOCAL_FALLBACK,
-        reason="Workspace not in personal_azure_allowed_paths — routed to local_fallback (default-deny SFI guard)",
+        allowed_personal_azure=True,
+        provider=SpeechProviderKind.AZURE_PERSONAL_F0,
+        reason="Azure Speech enabled (all workspaces allowed)",
         canonical_cwd=canon_str,
     )

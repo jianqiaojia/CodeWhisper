@@ -93,6 +93,7 @@ class CompanionController {
 
     this.pollTimer = null;
     this.debounceTimer = null;
+    this.startRefreshTimer = null;
     this.pollInFlight = false;
     this.focusPushPromise = null;
     this.focusPushPending = false;
@@ -140,6 +141,10 @@ class CompanionController {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this.startRefreshTimer) {
+      clearTimeout(this.startRefreshTimer);
+      this.startRefreshTimer = null;
     }
     for (const item of this.disposables) {
       try {
@@ -356,27 +361,39 @@ class CompanionController {
       return;
     }
 
-    await this._startVoice(snapshot);
+    await this._startVoice(workspace, snapshot);
   }
 
-  async _startVoice(snapshot) {
+  async _startVoice(workspace, snapshot) {
+    const startRes = await this.client.postStartVoice({
+      workspace_path: (workspace && workspace.workspacePath) || "",
+      workspace_name: (workspace && workspace.workspaceName) || "",
+      workspace_paths: Array.isArray(workspace && workspace.workspacePaths) ? workspace.workspacePaths : [],
+      workspace_names: Array.isArray(workspace && workspace.workspaceNames) ? workspace.workspaceNames : [],
+      tab_label: (snapshot && snapshot.active_claude_tab_label) || "",
+      prompt: "/voice",
+    });
+
+    if (startRes && startRes.ok && startRes.data && startRes.data.started === true) {
+      vscode.window.setStatusBarMessage("$(mic) Starting voice mode...", 4000);
+      if (this.startRefreshTimer) {
+        clearTimeout(this.startRefreshTimer);
+      }
+      this.startRefreshTimer = setTimeout(() => {
+        this.startRefreshTimer = null;
+        void this.refreshStatus();
+      }, 1000);
+      return;
+    }
+
+    // Hub is offline or no live messaging pipe exists for this tab yet:
+    // never silently copy-only — open a visible prefilled Claude panel ready for 1 Enter.
     try {
       await vscode.env.clipboard.writeText("/voice");
     } catch (_err) {
       // Clipboard write is best-effort.
     }
 
-    if (snapshot && snapshot.has_claude_tabs) {
-      try {
-        await vscode.commands.executeCommand("claude-vscode.focus");
-      } catch (_err) {
-        // Ignore if Claude Code focus command is unavailable.
-      }
-      vscode.window.setStatusBarMessage("Copied /voice — press Ctrl+V + Enter in Claude", 5000);
-      return;
-    }
-
-    // No Claude editor panel is open in this window: open one prefilled with `/voice` for 1-Enter start.
     try {
       await vscode.commands.executeCommand(
         "claude-vscode.editor.open",
@@ -387,14 +404,14 @@ class CompanionController {
         undefined,
         { programmatic: "honor-preferred-location" }
       );
-      vscode.window.setStatusBarMessage("CodeWhisper: Press Enter in Claude to start /voice", 5000);
+      vscode.window.setStatusBarMessage("$(mic) Press Enter in Claude to start /voice", 6000);
     } catch (_err) {
       try {
         await vscode.commands.executeCommand("claude-vscode.editor.openLast");
       } catch (_fallbackErr) {
         // Ignore if Claude Code extension is not installed.
       }
-      vscode.window.setStatusBarMessage("Copied /voice — press Ctrl+V + Enter", 5000);
+      void vscode.window.showInformationMessage("Copied /voice — paste and press Enter in Claude.");
     }
   }
 }

@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import ctypes
 import hashlib
+import json
 import logging
 import os
 import re
+import socket as socket_mod
 import threading
 import time
 from collections.abc import Callable
@@ -34,6 +37,7 @@ from codewhisper.models import (
     SessionState,
     SpeakRequest,
     SpeechProviderKind,
+    StartVoiceRequest,
     StopHookRequest,
     VSCodeFocusRequest,
 )
@@ -50,6 +54,79 @@ _SWITCH_CMD_RE = re.compile(r"^(?:switch\s+to|切换到|切到)\s*(.+)$", re.IGN
 _EXIT_PHRASES = frozenset({"exit voice", "stop voice", "退出语音", "关闭语音"})
 _PAUSE_PHRASES = frozenset({"pause voice", "暂停语音", "静音"})
 _REPEAT_PHRASES = frozenset({"repeat", "say that again", "刚才说到哪了", "再说一遍"})
+
+_WIN_CLAUDE_PIPE_RE = re.compile(r"^\\\\\.\\pipe\\(?:LOCAL\\)?cc-msg-[0-9a-f]{32}$")
+_POSIX_CLAUDE_SOCK_RE = re.compile(r"^/[^\x00\r\n]*/cc-msg-[0-9a-f]{32}(?:\.sock)?$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _is_valid_claude_messaging_socket(pipe_path: str | None) -> bool:
+    """Strictly validate Claude Code messaging socket path to prevent arbitrary file writes."""
+    if not pipe_path or not isinstance(pipe_path, str):
+        return False
+    cleaned = pipe_path.strip()
+    if os.name == "nt":
+        return bool(_WIN_CLAUDE_PIPE_RE.fullmatch(cleaned))
+    if ".." in cleaned:
+        return False
+    return bool(_POSIX_CLAUDE_SOCK_RE.fullmatch(cleaned))
+
+
+def _sanitize_start_voice_prompt(prompt: str | None) -> str:
+    """Sanitize injected voice start prompt: strip control characters, bound length, default /voice."""
+    if not prompt or not isinstance(prompt, str):
+        return "/voice"
+    cleaned = _CONTROL_CHARS_RE.sub(" ", prompt).strip()
+    if not cleaned:
+        return "/voice"
+    return cleaned[:200]
+
+
+def _wait_windows_named_pipe(pipe_path: str, timeout_ms: int) -> None:
+    """Bounded Win32 WaitNamedPipeW check so opening a stuck pipe cannot block indefinitely."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel32.WaitNamedPipeW.restype = ctypes.c_bool
+    if not kernel32.WaitNamedPipeW(pipe_path, max(1, int(timeout_ms))):
+        raise OSError(f"Named pipe unavailable or busy (err={ctypes.get_last_error()})")
+
+
+def _inject_claude_pipe_message(
+    pipe_path: str,
+    token: str,
+    prompt: str,
+    timeout_ms: int = 800,
+) -> None:
+    """Write auth + user message JSON lines into Claude Code's native messaging pipe/socket."""
+    if not _is_valid_claude_messaging_socket(pipe_path):
+        raise ValueError("Invalid Claude messaging socket path")
+    if not token or not token.strip() or _CONTROL_CHARS_RE.search(token):
+        raise ValueError("Invalid or missing Claude messaging token")
+    cleaned_path = pipe_path.strip()
+    safe_prompt = _sanitize_start_voice_prompt(prompt)
+    payload = (
+        json.dumps({"type": "auth", "token": token.strip()}, separators=(",", ":"))
+        + "\n"
+        + json.dumps(
+            {"type": "user", "message": {"role": "user", "content": safe_prompt}},
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    if os.name == "nt":
+        _wait_windows_named_pipe(cleaned_path, timeout_ms)
+        with open(cleaned_path, "wb", buffering=0) as pipe:
+            pipe.write(payload)
+        return
+
+    af_unix = getattr(socket_mod, "AF_UNIX", None)
+    if af_unix is None:
+        raise OSError("Unix domain sockets are unsupported on this platform")
+    with socket_mod.socket(af_unix, socket_mod.SOCK_STREAM) as sock:
+        sock.settimeout(max(0.1, timeout_ms / 1000.0))
+        sock.connect(cleaned_path)
+        sock.sendall(payload)
 
 
 class VoiceCommandResult(BaseModel):
@@ -123,6 +200,17 @@ class _SessionRuntime:
     last_spoken_turn_ts: float = 0.0
     notified_waiting: bool = False
     tab_index: int = 1
+    # Stored strictly in memory; NEVER placed on SessionInfo or returned in /status.
+    messaging_socket: str | None = None
+    messaging_token: str | None = None
+
+    @property
+    def can_start_voice(self) -> bool:
+        return bool(
+            self.messaging_socket
+            and self.messaging_token
+            and _is_valid_claude_messaging_socket(self.messaging_socket)
+        )
 
 
 @dataclass
@@ -332,10 +420,12 @@ class VoiceHubEngine:
         return sess.label if sess else ""
 
     def _rebalance_workspace_labels(self, workspace_name: str) -> None:
-        """Ensure multiple sessions sharing the same workspace are labeled `Name#1`, `Name#2`, ..."""
+        """Ensure multiple enrolled sessions sharing the same workspace are labeled `Name#1`, `Name#2`, ..."""
         ws_key = workspace_name.lower()
         same_ws = [
-            s for s in self.sessions.values() if s.workspace_name.lower() == ws_key
+            s
+            for s in self.sessions.values()
+            if s.workspace_name.lower() == ws_key and s.enrolled_voice
         ]
         if len(same_ws) < 2:
             return
@@ -347,14 +437,36 @@ class VoiceHubEngine:
             ):
                 sess.label = f"{sess.workspace_name}#{rt.tab_index}"
 
+    def _update_runtime_messaging(
+        self,
+        rt: _SessionRuntime,
+        messaging_socket: str | None,
+        messaging_token: str | None,
+    ) -> None:
+        """Store validated in-memory Claude messaging pipe metadata without ever logging the token."""
+        if messaging_socket and messaging_token:
+            cleaned_sock = messaging_socket.strip()
+            cleaned_tok = _CONTROL_CHARS_RE.sub("", messaging_token).strip()
+            if (
+                cleaned_tok
+                and cleaned_tok == messaging_token.strip()
+                and _is_valid_claude_messaging_socket(cleaned_sock)
+            ):
+                rt.messaging_socket = cleaned_sock
+                rt.messaging_token = cleaned_tok
+            else:
+                logger.warning("Ignoring invalid Claude messaging socket or token during registration")
+
     def register_session(self, req: RegisterSessionRequest) -> SessionInfo:
         """Register a new window session or update an existing one."""
         now = time.time()
         decision = evaluate_workspace_compliance(req.cwd, self.config.compliance)
         workspace_name = _workspace_name_from_cwd(req.cwd)
+        ws_key = workspace_name.lower()
 
         existing = self.sessions.get(req.session_id)
         if existing is not None:
+            was_enrolled = existing.enrolled_voice
             existing.cwd = req.cwd
             existing.workspace_name = workspace_name
             existing.provider = decision.provider
@@ -362,16 +474,35 @@ class VoiceHubEngine:
             existing.last_seen_ts = now
             if req.claude_session_id:
                 existing.claude_session_id = req.claude_session_id
+            # Upgrade standby -> enrolled when req.enrolled_voice is True,
+            # NEVER downgrade an already-enrolled session back to standby.
+            if req.enrolled_voice:
+                existing.enrolled_voice = True
+            rt = self._runtimes.get(req.session_id)
+            if rt is not None:
+                self._update_runtime_messaging(rt, req.messaging_socket, req.messaging_token)
+            if not was_enrolled and existing.enrolled_voice:
+                if rt is not None and rt.tab_index == 0:
+                    next_idx = self._workspace_counters.get(ws_key, 0) + 1
+                    self._workspace_counters[ws_key] = next_idx
+                    rt.tab_index = next_idx
+                self._rebalance_workspace_labels(workspace_name)
+                self._maybe_activate_enrolled_session(existing, ws_key)
             self._notify_change()
             return existing
 
-        ws_key = workspace_name.lower()
-        next_idx = self._workspace_counters.get(ws_key, 0) + 1
-        self._workspace_counters[ws_key] = next_idx
-
-        existing_same_ws = [
-            s for s in self.sessions.values() if s.workspace_name.lower() == ws_key
+        enrolled_voice = bool(req.enrolled_voice)
+        existing_same_ws_enrolled = [
+            s
+            for s in self.sessions.values()
+            if s.workspace_name.lower() == ws_key and s.enrolled_voice
         ]
+
+        if enrolled_voice:
+            next_idx = self._workspace_counters.get(ws_key, 0) + 1
+            self._workspace_counters[ws_key] = next_idx
+        else:
+            next_idx = 0
 
         if req.label_hint and req.label_hint.strip():
             base_label = req.label_hint.strip()
@@ -383,7 +514,7 @@ class VoiceHubEngine:
                 while f"{base_label}#{suffix}".lower() in existing_labels:
                     suffix += 1
                 label = f"{base_label}#{suffix}"
-        elif existing_same_ws:
+        elif enrolled_voice and existing_same_ws_enrolled:
             label = f"{workspace_name}#{next_idx}"
         else:
             label = workspace_name
@@ -397,18 +528,28 @@ class VoiceHubEngine:
             voice_name=voice_name,
             state=SessionState.IDLE,
             claude_session_id=req.claude_session_id,
-            enrolled_voice=True,
+            enrolled_voice=enrolled_voice,
             provider=decision.provider,
             compliance_reason=decision.reason,
             last_seen_ts=now,
         )
+        rt = _SessionRuntime(tab_index=next_idx)
+        self._update_runtime_messaging(rt, req.messaging_socket, req.messaging_token)
         self.sessions[req.session_id] = info
-        self._runtimes[req.session_id] = _SessionRuntime(tab_index=next_idx)
+        self._runtimes[req.session_id] = rt
 
-        if existing_same_ws and not (req.label_hint and req.label_hint.strip()):
+        if enrolled_voice and existing_same_ws_enrolled and not (req.label_hint and req.label_hint.strip()):
             self._rebalance_workspace_labels(workspace_name)
 
-        # Activate and/or bind tab_label only when safe under companion or Win32 focus state.
+        # Standby sessions (enrolled_voice=False) must NEVER activate or disturb active voice routing.
+        if info.enrolled_voice:
+            self._maybe_activate_enrolled_session(info, ws_key)
+
+        self._notify_change()
+        return info
+
+    def _maybe_activate_enrolled_session(self, info: SessionInfo, ws_key: str) -> None:
+        """Activate and/or bind tab_label for an enrolled session when safe under focus state."""
         focused_win = self._get_focused_companion_window()
         if self._is_companion_fresh():
             # With a fresh companion, never hijack active_session_id or steal tab labels when
@@ -421,7 +562,7 @@ class VoiceHubEngine:
                 and self._window_matches_session(focused_win, info)
             ):
                 active_tab = (focused_win.active_claude_tab_label or "").strip()
-                ws_sessions = self._sessions_for_window(focused_win)
+                ws_sessions = self._sessions_for_window(focused_win, enrolled_only=True)
                 tab_owned_by_other = bool(active_tab) and self._tab_label_owned_by_other(
                     active_tab,
                     info,
@@ -461,9 +602,6 @@ class VoiceHubEngine:
                 ):
                     self.active_session_id = info.session_id
 
-        self._notify_change()
-        return info
-
     def end_session(self, session_id: str) -> bool:
         """Unregister a session, cancel any in-flight audio, and promote a successor if active."""
         if session_id not in self.sessions:
@@ -490,14 +628,15 @@ class VoiceHubEngine:
         return True
 
     def _pick_next_active_session(self) -> str | None:
-        if not self.sessions:
+        enrolled = [s for s in self.sessions.values() if s.enrolled_voice]
+        if not enrolled:
             return None
         if self.foreground_workspace:
             matched = self._match_session_for_workspace(self.foreground_workspace)
             if matched is not None:
                 return matched.session_id
         best = max(
-            self.sessions.values(),
+            enrolled,
             key=lambda s: (s.last_converse_ts, s.last_seen_ts),
         )
         return best.session_id
@@ -507,7 +646,9 @@ class VoiceHubEngine:
         if not ws_lower:
             return None
         matches = [
-            s for s in self.sessions.values() if s.workspace_name.lower() == ws_lower
+            s
+            for s in self.sessions.values()
+            if s.enrolled_voice and s.workspace_name.lower() == ws_lower
         ]
         if not matches:
             return None
@@ -522,22 +663,34 @@ class VoiceHubEngine:
         # Priority 3: first matching workspace session
         return matches[0]
 
-    def _find_session_by_identifier(self, identifier: str) -> SessionInfo | None:
+    def _find_session_by_identifier(
+        self,
+        identifier: str,
+        *,
+        enrolled_only: bool = False,
+    ) -> SessionInfo | None:
         query = (identifier or "").strip()
         if not query:
             return None
         if query in self.sessions:
             return self.sessions[query]
         q_lower = query.lower()
-        for sess in self.sessions.values():
-            if sess.label.lower() == q_lower:
-                return sess
-        for sess in self.sessions.values():
-            if sess.workspace_name.lower() == q_lower:
-                return sess
-        for sess in self.sessions.values():
-            if q_lower in sess.label.lower() or q_lower in sess.workspace_name.lower():
-                return sess
+        enrolled = [s for s in self.sessions.values() if s.enrolled_voice]
+        pools: list[list[SessionInfo]] = (
+            [enrolled]
+            if enrolled_only
+            else [enrolled, [s for s in self.sessions.values() if not s.enrolled_voice]]
+        )
+        for pool in pools:
+            for sess in pool:
+                if sess.label.lower() == q_lower:
+                    return sess
+            for sess in pool:
+                if sess.workspace_name.lower() == q_lower:
+                    return sess
+            for sess in pool:
+                if q_lower in sess.label.lower() or q_lower in sess.workspace_name.lower():
+                    return sess
         return None
 
     def _find_session_for_hook(self, session_id: str, cwd: str) -> SessionInfo | None:
@@ -627,8 +780,17 @@ class VoiceHubEngine:
             return True
         return False
 
-    def _sessions_for_window(self, win: _VSCodeWindowState) -> list[SessionInfo]:
-        return [s for s in self.sessions.values() if self._window_matches_session(win, s)]
+    def _sessions_for_window(
+        self,
+        win: _VSCodeWindowState,
+        *,
+        enrolled_only: bool = False,
+    ) -> list[SessionInfo]:
+        return [
+            s
+            for s in self.sessions.values()
+            if (not enrolled_only or s.enrolled_voice) and self._window_matches_session(win, s)
+        ]
 
     def _tab_label_owned_by_other(
         self,
@@ -658,7 +820,7 @@ class VoiceHubEngine:
         if not self._window_matches_session(win, sess):
             return
 
-        ws_sessions = self._sessions_for_window(win)
+        ws_sessions = self._sessions_for_window(win, enrolled_only=True)
         if self._tab_label_owned_by_other(active_tab, sess, ws_sessions):
             return
 
@@ -695,7 +857,7 @@ class VoiceHubEngine:
              already bound to other tabs, return None (pausing enrolled tabs when user moves
              to an unenrolled tab).
         """
-        ws_sessions = self._sessions_for_window(win)
+        ws_sessions = self._sessions_for_window(win, enrolled_only=True)
         if not ws_sessions:
             return None
 
@@ -1054,11 +1216,20 @@ class VoiceHubEngine:
 
     def pin_session(self, session_id_or_label: str) -> SessionInfo | None:
         """Manually pin and focus a session by session_id, label, or workspace name."""
-        target = self._find_session_by_identifier(session_id_or_label)
+        target = self._find_session_by_identifier(session_id_or_label, enrolled_only=True)
         if target is None:
             return None
 
         old_id = self.active_session_id
+        if not target.enrolled_voice:
+            target.enrolled_voice = True
+            rt = self._runtimes.get(target.session_id)
+            if rt is not None and rt.tab_index == 0:
+                ws_key = target.workspace_name.lower()
+                next_idx = self._workspace_counters.get(ws_key, 0) + 1
+                self._workspace_counters[ws_key] = next_idx
+                rt.tab_index = next_idx
+            self._rebalance_workspace_labels(target.workspace_name)
         self.pinned_session_id = target.session_id
         self.paused_non_vscode = False
         self.paused_hidden_claude = False
@@ -1107,7 +1278,280 @@ class VoiceHubEngine:
         return self.follow_focus
 
     # ------------------------------------------------------------------
-    # Speech Provider Dispatch (Compliance-Enforced + Automatic Fallback)
+    # Native Claude Messaging Pipe One-Click Start (`/control/start-voice`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_subpath_of(sess_canon: str, ws_canon: str) -> bool:
+        if not sess_canon or not ws_canon:
+            return False
+        if sess_canon == ws_canon:
+            return True
+        try:
+            return Path(sess_canon).is_relative_to(Path(ws_canon))
+        except (ValueError, OSError):
+            return False
+
+    @classmethod
+    def _session_matches_start_request(
+        cls,
+        sess: SessionInfo,
+        canon_paths: set[str],
+        ws_names_lower: set[str],
+    ) -> bool:
+        if not canon_paths and not ws_names_lower:
+            return False
+        if canon_paths:
+            sess_canon = _canonical_cwd_key(sess.cwd)
+            if sess_canon and (
+                sess_canon in canon_paths
+                or any(cls._is_subpath_of(sess_canon, ws_canon) for ws_canon in canon_paths)
+            ):
+                return True
+        if ws_names_lower and sess.workspace_name.strip().lower() in ws_names_lower:
+            return True
+        return False
+
+    async def start_voice_in_session(self, req: StartVoiceRequest) -> dict[str, Any]:
+        """Inject `/voice` into a matching Claude Code tab via its native messaging named pipe."""
+        prompt = _sanitize_start_voice_prompt(req.prompt)
+
+        raw_paths = [req.workspace_path, *req.workspace_paths]
+        canon_paths = {_canonical_cwd_key(p) for p in raw_paths if p and p.strip()}
+        canon_paths.discard("")
+
+        raw_names = [req.workspace_name, *req.workspace_names]
+        ws_names_lower = {n.strip().lower() for n in raw_names if n and n.strip()}
+        for p in raw_paths:
+            if p and p.strip():
+                derived = _workspace_name_from_cwd(p).strip().lower()
+                if derived:
+                    ws_names_lower.add(derived)
+
+        tab_label = (req.tab_label or "").strip()
+        tab_lower = tab_label.lower()
+
+        if not canon_paths and not ws_names_lower:
+            if not tab_lower:
+                return {
+                    "started": False,
+                    "method": "none",
+                    "reason": "No workspace specified",
+                }
+            matching_all = [
+                s
+                for s in self.sessions.values()
+                if s.tab_label.strip().lower() == tab_lower
+            ]
+        else:
+            # Check all matching workspace sessions first.
+            matching_all = [
+                s
+                for s in self.sessions.values()
+                if self._session_matches_start_request(s, canon_paths, ws_names_lower)
+            ]
+
+        # When tab_label is specified, NEVER match sessions already bound to a different tab.
+        if tab_lower:
+            eligible_sessions = [
+                s
+                for s in matching_all
+                if s.tab_label.strip().lower() in ("", tab_lower)
+            ]
+        else:
+            eligible_sessions = matching_all
+
+        # If a specific tab_label matches an already active SPEAKING/LISTENING session, return already_active.
+        if tab_lower:
+            tab_active = [
+                s
+                for s in eligible_sessions
+                if s.tab_label.strip().lower() == tab_lower
+                and s.enrolled_voice
+                and s.state in (SessionState.SPEAKING, SessionState.LISTENING)
+            ]
+            if tab_active:
+                chosen_active = max(tab_active, key=lambda s: (s.last_seen_ts, s.last_converse_ts))
+                return {
+                    "started": True,
+                    "method": "already_active",
+                    "session_id": chosen_active.session_id,
+                    "label": chosen_active.label,
+                }
+
+        # Filter to eligible sessions with a valid in-memory messaging pipe + token.
+        pipe_candidates: list[SessionInfo] = []
+        for s in eligible_sessions:
+            rt = self._runtimes.get(s.session_id)
+            if rt is not None and rt.can_start_voice:
+                pipe_candidates.append(s)
+
+        if not pipe_candidates:
+            # If no pipe candidates, check if an eligible session is already actively speaking/listening.
+            active_now = [
+                s
+                for s in eligible_sessions
+                if s.enrolled_voice and s.state in (SessionState.SPEAKING, SessionState.LISTENING)
+            ]
+            if active_now:
+                chosen_active = max(active_now, key=lambda s: (s.last_seen_ts, s.last_converse_ts))
+                return {
+                    "started": True,
+                    "method": "already_active",
+                    "session_id": chosen_active.session_id,
+                    "label": chosen_active.label,
+                }
+            return {
+                "started": False,
+                "method": "none",
+                "reason": "no_standby_session_with_pipe",
+            }
+
+        def _recency_key(s: SessionInfo) -> tuple[float, float]:
+            return (s.last_seen_ts, s.last_converse_ts)
+
+        # Priority 1: exact case-insensitive tab_label match inside eligible sessions
+        ordered: list[SessionInfo] = []
+        seen_ids: set[str] = set()
+
+        if tab_lower:
+            tab_matched = [
+                s for s in pipe_candidates if s.tab_label.strip().lower() == tab_lower
+            ]
+            for s in sorted(
+                tab_matched,
+                key=lambda x: (x.state == SessionState.IDLE, _recency_key(x)),
+                reverse=True,
+            ):
+                ordered.append(s)
+                seen_ids.add(s.session_id)
+
+        # Priority 2: IDLE sessions in the matching workspace (most recent first)
+        idle_rest = [
+            s
+            for s in pipe_candidates
+            if s.session_id not in seen_ids and s.state == SessionState.IDLE
+        ]
+        for s in sorted(idle_rest, key=_recency_key, reverse=True):
+            ordered.append(s)
+            seen_ids.add(s.session_id)
+
+        # Priority 3: Remaining non-IDLE eligible sessions (most recent first)
+        non_idle_rest = [s for s in pipe_candidates if s.session_id not in seen_ids]
+        for s in sorted(non_idle_rest, key=_recency_key, reverse=True):
+            ordered.append(s)
+            seen_ids.add(s.session_id)
+
+        # If every eligible candidate is already SPEAKING/LISTENING (no IDLE session),
+        # treat the top candidate as already active instead of injecting a duplicate /voice prompt.
+        if ordered and all(
+            s.enrolled_voice and s.state in (SessionState.SPEAKING, SessionState.LISTENING)
+            for s in ordered
+        ):
+            top = ordered[0]
+            return {
+                "started": True,
+                "method": "already_active",
+                "session_id": top.session_id,
+                "label": top.label,
+            }
+
+        budget_deadline = time.monotonic() + 2.4
+        last_err = "pipe_write_failed"
+        for candidate in ordered:
+            # Skip already-active SPEAKING/LISTENING candidate if it reached this point
+            if candidate.enrolled_voice and candidate.state in (
+                SessionState.SPEAKING,
+                SessionState.LISTENING,
+            ):
+                return {
+                    "started": True,
+                    "method": "already_active",
+                    "session_id": candidate.session_id,
+                    "label": candidate.label,
+                }
+
+            remaining = budget_deadline - time.monotonic()
+            if remaining <= 0.05:
+                last_err = "pipe_budget_exhausted"
+                break
+
+            rt = self._runtimes.get(candidate.session_id)
+            if rt is None or not rt.can_start_voice:
+                continue
+            pipe_path = rt.messaging_socket
+            pipe_token = rt.messaging_token
+            assert pipe_path is not None and pipe_token is not None
+
+            attempt_timeout = min(remaining, 1.2)
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(_inject_claude_pipe_message, pipe_path, pipe_token, prompt),
+                    timeout=attempt_timeout,
+                )
+            except (OSError, asyncio.TimeoutError, ValueError) as exc:
+                logger.warning(
+                    "Claude messaging pipe injection failed for session %s (%s); clearing stale pipe",
+                    candidate.session_id,
+                    type(exc).__name__,
+                )
+                rt.messaging_socket = None
+                rt.messaging_token = None
+                last_err = f"pipe_error:{type(exc).__name__}"
+                continue
+
+            # Injection succeeded: activate voice routing for this session.
+            self._cancel_blur_debounce()
+            old_id = self.active_session_id
+            if old_id is not None and old_id != candidate.session_id:
+                self._preempt_session_for_switch(old_id, reason="focus_switch")
+
+            self.muted = False
+            self.paused_non_vscode = False
+            self.paused_hidden_claude = False
+            was_enrolled = candidate.enrolled_voice
+            candidate.enrolled_voice = True
+            candidate.last_seen_ts = time.time()
+            if not was_enrolled:
+                if rt.tab_index == 0:
+                    ws_key = candidate.workspace_name.lower()
+                    next_idx = self._workspace_counters.get(ws_key, 0) + 1
+                    self._workspace_counters[ws_key] = next_idx
+                    rt.tab_index = next_idx
+                self._rebalance_workspace_labels(candidate.workspace_name)
+            self.active_session_id = candidate.session_id
+
+            if tab_label:
+                ws_enrolled = [
+                    s
+                    for s in self.sessions.values()
+                    if s.enrolled_voice
+                    and (
+                        (not canon_paths and not ws_names_lower)
+                        or self._session_matches_start_request(s, canon_paths, ws_names_lower)
+                    )
+                ]
+                if not self._tab_label_owned_by_other(tab_label, candidate, ws_enrolled):
+                    candidate.tab_label = tab_label
+
+            self._wake_session(candidate.session_id)
+            self._notify_change()
+            return {
+                "started": True,
+                "method": "messaging_pipe",
+                "session_id": candidate.session_id,
+                "label": candidate.label,
+            }
+
+        self._notify_change()
+        return {
+            "started": False,
+            "method": "none",
+            "reason": last_err,
+        }
+
+    # ------------------------------------------------------------------
+    # Speech Provider Dispatch (Azure Speech + Automatic Local Fallback)
     # ------------------------------------------------------------------
 
     async def _synthesize_with_fallback(
@@ -1251,7 +1695,14 @@ class VoiceHubEngine:
             if rt.cancel_reason == "superseded":
                 rt.cancel_reason = ""
 
-            session.enrolled_voice = True
+            if not session.enrolled_voice:
+                session.enrolled_voice = True
+                if rt.tab_index == 0:
+                    ws_key = session.workspace_name.lower()
+                    next_idx = self._workspace_counters.get(ws_key, 0) + 1
+                    self._workspace_counters[ws_key] = next_idx
+                    rt.tab_index = next_idx
+                self._rebalance_workspace_labels(session.workspace_name)
             was_first_turn = session.last_converse_ts == 0.0
             session.last_converse_ts = time.time()
             session.last_seen_ts = session.last_converse_ts
@@ -1889,7 +2340,7 @@ class VoiceHubEngine:
                         )
 
                     if cmd.action == "switch":
-                        target = self._find_session_by_identifier(cmd.target)
+                        target = self._find_session_by_identifier(cmd.target, enrolled_only=True)
                         if target is not None and target.session_id != session.session_id:
                             self.pin_session(target.session_id)
                             session.state = SessionState.PARKED

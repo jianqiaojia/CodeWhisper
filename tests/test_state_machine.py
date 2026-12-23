@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from codewhisper.config import AudioSettings, CodeWhisperConfig, ComplianceSettings, HubSettings, SummarizerSettings
+from codewhisper.config import AudioSettings, CodeWhisperConfig, HubSettings, SummarizerSettings
+from codewhisper.hub import state_machine as sm_mod
 from codewhisper.hub.state_machine import VoiceHubEngine, parse_voice_command
 from codewhisper.models import (
     ConverseRequest,
@@ -20,6 +21,7 @@ from codewhisper.models import (
     RegisterSessionRequest,
     SessionState,
     SpeechProviderKind,
+    StartVoiceRequest,
     StopHookRequest,
     VSCodeFocusRequest,
 )
@@ -130,6 +132,7 @@ class FakeAudioManager:
 
 
 def _make_config(allowed_paths: list[str] | None = None) -> CodeWhisperConfig:
+    _ = allowed_paths
     return CodeWhisperConfig(
         hub=HubSettings(
             enable_overlay=False,
@@ -138,11 +141,6 @@ def _make_config(allowed_paths: list[str] | None = None) -> CodeWhisperConfig:
         ),
         audio=AudioSettings(play_chimes=False),
         summarizer=SummarizerSettings(enabled=False),
-        compliance=ComplianceSettings(
-            personal_azure_allowed_paths=allowed_paths or [r"C:\Personal\CodeWhisper", r"C:\Personal\F"],
-            corp_blocked_paths=[r"C:\Corp\SecretRepo"],
-            block_corporate_git_remotes=False,
-        ),
     )
 
 
@@ -184,9 +182,9 @@ async def test_multi_tab_same_cwd_disambiguation_and_distinct_voices() -> None:
     assert s2.label == "F#2"
     assert s1.voice_name != s2.voice_name
 
-    # Corporate workspace defaults to local_fallback
-    corp = engine.register_session(RegisterSessionRequest(session_id="corp-1", cwd=r"C:\Corp\SecretRepo"))
-    assert corp.provider == SpeechProviderKind.LOCAL_FALLBACK
+    # All workspaces (any path) use Azure Speech directly without directory restrictions
+    other = engine.register_session(RegisterSessionRequest(session_id="other-1", cwd=r"C:\AnyDrive\AnyRepo"))
+    assert other.provider == SpeechProviderKind.AZURE_PERSONAL_F0
 
 
 @pytest.mark.asyncio
@@ -1993,3 +1991,574 @@ async def test_converse_barge_in_mode_off_skips_barge_in_and_uses_interruptible_
     assert audio.play_calls == 1
     assert audio.record_calls == 1
     await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_standby_session_isolation_no_hijack_no_stop_hook_and_no_secret_leak() -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    pipe_a = r"\\.\pipe\LOCAL\cc-msg-0123456789abcdef0123456789abcdef"
+    token_a = "super-secret-pipe-token-12345"
+
+    # 1. Standby registration MUST NOT set active_session_id when no enrolled session exists
+    standby = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-1",
+            cwd=r"C:\Personal\CodeWhisper",
+            enrolled_voice=False,
+            messaging_socket=pipe_a,
+            messaging_token=token_a,
+        )
+    )
+    assert standby.enrolled_voice is False
+    assert engine.active_session_id is None
+
+    # 2. GET /status snapshot NEVER leaks messaging_socket or messaging_token
+    status_json = engine.get_status().model_dump_json()
+    assert pipe_a not in status_json
+    assert token_a not in status_json
+    assert "messaging_socket" not in status_json
+    assert "messaging_token" not in status_json
+
+    # 3. Active voice routing ignores standby sessions (Win32 focus + VS Code companion focus)
+    engine.on_focus_event(
+        FocusEvent(
+            hwnd=1,
+            title="app.py - CodeWhisper - Visual Studio Code",
+            is_vscode=True,
+            workspace_name="CodeWhisper",
+        )
+    )
+    assert engine.active_session_id is None
+
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="w1",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab A",
+            visible_claude_tabs=["Tab A"],
+            all_claude_tab_labels=["Tab A"],
+        )
+    )
+    assert engine.active_session_id is None
+
+    # 4. Stop hook and Notification hook MUST NOT speak for standby sessions
+    stop_res = await engine.handle_stop_hook(
+        StopHookRequest(session_id="standby-1", cwd=r"C:\Personal\CodeWhisper", text="Task done.")
+    )
+    assert stop_res["queued"] is False
+    assert stop_res["reason"] == "session_not_enrolled"
+
+    notif_res = await engine.handle_notification_hook(
+        NotificationHookRequest(session_id="standby-1", cwd=r"C:\Personal\CodeWhisper", message="Need approval")
+    )
+    assert notif_res["status"] == "skipped"
+    assert notif_res["reason"] == "session_not_enrolled"
+
+    # 5. Enrolling another session and registering a second standby session does NOT steal active_session_id
+    enrolled = engine.register_session(
+        RegisterSessionRequest(
+            session_id="enrolled-1",
+            cwd=r"C:\Personal\F",
+            enrolled_voice=True,
+        )
+    )
+    assert enrolled.enrolled_voice is True
+    engine.pin_session("enrolled-1")
+    assert engine.active_session_id == "enrolled-1"
+
+    standby_2 = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-2",
+            cwd=r"C:\Personal\F",
+            enrolled_voice=False,
+            messaging_socket=r"\\.\pipe\LOCAL\cc-msg-fedcba9876543210fedcba9876543210",
+            messaging_token="another-secret-token",
+        )
+    )
+    assert standby_2.enrolled_voice is False
+    assert engine.active_session_id == "enrolled-1"
+
+    # 6. Standby re-registration on an already-enrolled session MUST NEVER downgrade enrolled_voice
+    updated = engine.register_session(
+        RegisterSessionRequest(
+            session_id="enrolled-1",
+            cwd=r"C:\Personal\F",
+            enrolled_voice=False,
+            messaging_socket=pipe_a,
+            messaging_token=token_a,
+        )
+    )
+    assert updated.enrolled_voice is True
+
+    # 7. Ending enrolled-1 MUST NOT promote a standby session to active_session_id
+    engine.end_session("enrolled-1")
+    assert engine.active_session_id is None
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_voice_validates_pipe_injects_and_falls_back_on_dead_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    # 1. Invalid pipe paths (path traversal / arbitrary file) are strictly rejected
+    bad_paths = [
+        r"C:\Windows\Temp\evil.txt",
+        r"\\.\pipe\LOCAL\cc-msg-short",
+        r"\\.\pipe\LOCAL\other-pipe-0123456789abcdef0123456789abcdef",
+        r"\\.\pipe\..\evil",
+        "",
+    ]
+    for bad in bad_paths:
+        assert sm_mod._is_valid_claude_messaging_socket(bad) is False
+
+    good_pipe_1 = r"\\.\pipe\LOCAL\cc-msg-11111111111111111111111111111111"
+    good_pipe_2 = r"\\.\pipe\cc-msg-22222222222222222222222222222222"
+    if sm_mod.os.name == "nt":
+        assert sm_mod._is_valid_claude_messaging_socket(good_pipe_1) is True
+        assert sm_mod._is_valid_claude_messaging_socket(good_pipe_2) is True
+
+    # Register an evil-pipe session — pipe must be ignored so start-voice cannot touch it
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="evil-sess",
+            cwd=r"C:\Personal\CodeWhisper",
+            enrolled_voice=False,
+            messaging_socket=r"C:\Windows\Temp\evil.txt",
+            messaging_token="tok-evil",
+        )
+    )
+    res_evil = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path=r"C:\Personal\CodeWhisper")
+    )
+    assert res_evil["started"] is False
+    assert res_evil["method"] == "none"
+
+    # 2. Dead newest pipe falls back to next live standby session in same workspace
+    s_old = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-live",
+            cwd=r"C:\Personal\CodeWhisper",
+            enrolled_voice=False,
+            messaging_socket=good_pipe_1,
+            messaging_token="tok-live",
+        )
+    )
+    s_old.last_seen_ts = 100.0
+
+    s_new = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-dead",
+            cwd=r"C:\Personal\CodeWhisper",
+            enrolled_voice=False,
+            messaging_socket=good_pipe_2,
+            messaging_token="tok-dead",
+        )
+    )
+    s_new.last_seen_ts = 200.0
+
+    injected_calls: list[tuple[str, str, str]] = []
+
+    def _fake_inject(pipe_path: str, token: str, prompt: str) -> None:
+        injected_calls.append((pipe_path, token, prompt))
+        if pipe_path == good_pipe_2:
+            raise OSError("Broken pipe: claude.exe exited")
+
+    monkeypatch.setattr(sm_mod, "_inject_claude_pipe_message", _fake_inject)
+
+    engine.muted = True
+    engine.paused_non_vscode = True
+    engine.paused_hidden_claude = True
+
+    res = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"C:\Personal\CodeWhisper",
+            tab_label="Main Claude Tab",
+            prompt="/voice\r\n  ",
+        )
+    )
+    assert res["started"] is True
+    assert res["method"] == "messaging_pipe"
+    assert res["session_id"] == "standby-live"
+    assert res["label"] == s_old.label
+
+    # First attempted dead newest pipe (cleared), then succeeded on live fallback pipe with sanitized prompt
+    assert injected_calls == [
+        (good_pipe_2, "tok-dead", "/voice"),
+        (good_pipe_1, "tok-live", "/voice"),
+    ]
+    assert engine._runtimes["standby-dead"].messaging_socket is None
+    assert engine._runtimes["standby-dead"].messaging_token is None
+
+    # Engine unmuted, unpaused, enrolled, activated, and bound tab_label
+    assert engine.muted is False
+    assert engine.paused_non_vscode is False
+    assert engine.paused_hidden_claude is False
+    assert engine.sessions["standby-live"].enrolled_voice is True
+    assert engine.active_session_id == "standby-live"
+    assert engine.sessions["standby-live"].tab_label == "Main Claude Tab"
+
+    # 3. When session is already SPEAKING/LISTENING, start_voice returns already_active without re-injecting
+    engine.sessions["standby-live"].state = SessionState.LISTENING
+    res_active = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"C:\Personal\CodeWhisper",
+            tab_label="Main Claude Tab",
+        )
+    )
+    assert res_active["started"] is True
+    assert res_active["method"] == "already_active"
+    assert res_active["session_id"] == "standby-live"
+    assert len(injected_calls) == 2
+
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_voice_same_workspace_never_hijacks_differently_bound_tab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    pipe_a = r"\\.\pipe\LOCAL\cc-msg-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    s_a = engine.register_session(
+        RegisterSessionRequest(
+            session_id="tab-a-sess",
+            cwd=r"C:\Personal\CodeWhisper",
+            enrolled_voice=True,
+            messaging_socket=pipe_a,
+            messaging_token="tok-a",
+        )
+    )
+    s_a.tab_label = "Tab A"
+    s_a.state = SessionState.PARKED
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    # Clicking Start on unenrolled Tab B (no pipe for Tab B) must NOT hijack Tab A
+    res_parked = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"C:\Personal\CodeWhisper",
+            tab_label="Tab B",
+        )
+    )
+    assert res_parked["started"] is False
+    assert res_parked["method"] == "none"
+    assert injected == []
+    assert s_a.tab_label == "Tab A"
+
+    # Even if Tab A is actively LISTENING, clicking Start on Tab B must NOT report already_active for Tab A
+    s_a.state = SessionState.LISTENING
+    res_listening = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"C:\Personal\CodeWhisper",
+            tab_label="Tab B",
+        )
+    )
+    assert res_listening["started"] is False
+    assert res_listening["method"] == "none"
+    assert injected == []
+
+    # When Tab B has its own unbound standby pipe, clicking Start on Tab B injects ONLY into Tab B
+    pipe_b = r"\\.\pipe\LOCAL\cc-msg-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="tab-b-standby",
+            cwd=r"C:\Personal\CodeWhisper",
+            enrolled_voice=False,
+            messaging_socket=pipe_b,
+            messaging_token="tok-b",
+        )
+    )
+    res_b = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"C:\Personal\CodeWhisper",
+            tab_label="Tab B",
+        )
+    )
+    assert res_b["started"] is True
+    assert res_b["method"] == "messaging_pipe"
+    assert res_b["session_id"] == "tab-b-standby"
+    assert injected == [(pipe_b, "tok-b", "/voice")]
+    assert engine.sessions["tab-b-standby"].tab_label == "Tab B"
+    assert s_a.tab_label == "Tab A"
+
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_voice_empty_workspace_does_not_match_other_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    pipe_other = r"\\.\pipe\LOCAL\cc-msg-cccccccccccccccccccccccccccccccc"
+    s_other = engine.register_session(
+        RegisterSessionRequest(
+            session_id="other-standby",
+            cwd=r"C:\Personal\OtherRepo",
+            enrolled_voice=False,
+            messaging_socket=pipe_other,
+            messaging_token="tok-other",
+        )
+    )
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    # Empty workspace_path, workspace_name, and tab_label must fail immediately
+    res_empty = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path="", workspace_name="", tab_label="")
+    )
+    assert res_empty == {
+        "started": False,
+        "method": "none",
+        "reason": "No workspace specified",
+    }
+    assert injected == []
+    assert s_other.enrolled_voice is False
+    assert engine.active_session_id is None
+
+    # Empty workspace with non-matching tab_label also must not touch unbound OtherRepo standby
+    res_tab_miss = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path="", workspace_name="", tab_label="Tab X")
+    )
+    assert res_tab_miss["started"] is False
+    assert injected == []
+
+    # Empty workspace with exact bound tab_label matches only that bound session
+    s_other.tab_label = "Bound Tab X"
+    res_tab_hit = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path="", workspace_name="", tab_label="Bound Tab X")
+    )
+    assert res_tab_hit["started"] is True
+    assert res_tab_hit["session_id"] == "other-standby"
+    assert injected == [(pipe_other, "tok-other", "/voice")]
+
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_voice_matches_subfolder_workspace_and_respects_budget_and_wait_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    pipe_sub = r"\\.\pipe\LOCAL\cc-msg-dddddddddddddddddddddddddddddddd"
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="mono-sub-sess",
+            cwd=r"C:\Projects\Mono\packages\app",
+            enrolled_voice=False,
+            messaging_socket=pipe_sub,
+            messaging_token="tok-sub",
+        )
+    )
+
+    # Confirm sibling path prefix trap (Mono2 vs Mono) does NOT falsely match
+    pipe_sibling = r"\\.\pipe\LOCAL\cc-msg-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="mono2-sibling",
+            cwd=r"C:\Projects\Mono2\packages\app",
+            enrolled_voice=False,
+            messaging_socket=pipe_sibling,
+            messaging_token="tok-sib",
+        )
+    )
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    res_sub = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path=r"C:\Projects\Mono")
+    )
+    assert res_sub["started"] is True
+    assert res_sub["method"] == "messaging_pipe"
+    assert res_sub["session_id"] == "mono-sub-sess"
+    assert injected == [(pipe_sub, "tok-sub", "/voice")]
+    assert engine.sessions["mono2-sibling"].enrolled_voice is False
+
+    # On Windows, WaitNamedPipeW raises OSError promptly when pipe does not exist (never hangs open())
+    monkeypatch.undo()
+    if sm_mod.os.name == "nt":
+        nonexistent_pipe = r"\\.\pipe\LOCAL\cc-msg-99999999999999999999999999999999"
+        t0 = time.monotonic()
+        with pytest.raises(OSError, match="Named pipe unavailable or busy"):
+            sm_mod._inject_claude_pipe_message(nonexistent_pipe, "tok-test", "/voice", timeout_ms=50)
+        assert (time.monotonic() - t0) < 1.0
+
+    # Verify total budget enforcement caps multi-candidate retries well inside 3500ms
+    engine2 = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+    for idx in range(5):
+        engine2.register_session(
+            RegisterSessionRequest(
+                session_id=f"slow-cand-{idx}",
+                cwd=r"C:\Projects\SlowRepo",
+                enrolled_voice=False,
+                messaging_socket=rf"\\.\pipe\LOCAL\cc-msg-{idx:032x}",
+                messaging_token=f"tok-{idx}",
+            )
+        )
+
+    attempts = 0
+    real_monotonic = time.monotonic
+    fake_now = [100.0]
+
+    def _slow_inject(pipe_path: str, token: str, prompt: str) -> None:
+        nonlocal attempts
+        _ = pipe_path, token, prompt
+        attempts += 1
+        fake_now[0] += 1.25
+        raise OSError("timed out")
+
+    monkeypatch.setattr(sm_mod.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(sm_mod, "_inject_claude_pipe_message", _slow_inject)
+    try:
+        res_budget = await engine2.start_voice_in_session(
+            StartVoiceRequest(workspace_path=r"C:\Projects\SlowRepo")
+        )
+    finally:
+        monkeypatch.setattr(sm_mod.time, "monotonic", real_monotonic)
+
+    assert res_budget["started"] is False
+    assert res_budget["reason"] == "pipe_budget_exhausted"
+    assert attempts == 2  # Stopped after 2.5s elapsed (> 2.4s budget) instead of trying all 5
+
+    await engine2.shutdown()
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_overlay_filters_standby_sessions_and_register_preserves_single_enrolled_label() -> None:
+    from codewhisper.hub.overlay import VoiceHubOverlay
+
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+    overlay = VoiceHubOverlay(engine, enabled=False)
+
+    # 1 standby + 1 enrolled in the same workspace must keep enrolled session label clean ("Repo", not "Repo#2")
+    standby = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-repo",
+            cwd=r"C:\Personal\Repo",
+            enrolled_voice=False,
+        )
+    )
+    enrolled = engine.register_session(
+        RegisterSessionRequest(
+            session_id="enrolled-repo",
+            cwd=r"C:\Personal\Repo",
+            enrolled_voice=True,
+        )
+    )
+    assert standby.enrolled_voice is False
+    assert enrolled.label == "Repo"
+
+    # Adding a second standby in the same workspace still keeps the single enrolled label clean
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-repo-2",
+            cwd=r"C:\Personal\Repo",
+            enrolled_voice=False,
+        )
+    )
+    assert engine.sessions["enrolled-repo"].label == "Repo"
+
+    # Overlay pill filtering includes ONLY enrolled sessions (standby tabs excluded)
+    status = engine.get_status()
+    assert len(status.sessions) == 3
+    overlay_enrolled = overlay._enrolled_sessions(status)
+    assert [s.session_id for s in overlay_enrolled] == ["enrolled-repo"]
+    sig = overlay._build_pills_signature(status)
+    assert len(sig) == 1
+    assert sig[0][0] == "enrolled-repo"
+    assert sig[0][1] == "Repo"
+
+    # _find_session_by_identifier prefers enrolled sessions over standby sessions for label/workspace lookup
+    assert engine._find_session_by_identifier("Repo") is enrolled
+    assert engine._find_session_by_identifier("Repo", enrolled_only=True) is enrolled
+    # Standby-only workspace is ignored by pin_session(workspace_name)
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-only",
+            cwd=r"C:\Personal\StandbyOnly",
+            enrolled_voice=False,
+        )
+    )
+    assert engine.pin_session("StandbyOnly") is None
+
+    # Upgrading the first standby to enrolled now produces clean Repo#1 / Repo#2 across the 2 enrolled sessions
+    upgraded = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-repo",
+            cwd=r"C:\Personal\Repo",
+            enrolled_voice=True,
+        )
+    )
+    assert upgraded.enrolled_voice is True
+    assert engine.sessions["enrolled-repo"].label == "Repo#1"
+    assert upgraded.label == "Repo#2"
+
+    overlay.stop()
+    await engine.shutdown()
+

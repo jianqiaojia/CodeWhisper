@@ -26,6 +26,8 @@ class _LocalTestHub:
         self.sessions: dict[str, dict[str, Any]] = {}
         self.active_session_id: str | None = None
         self.auth_headers_seen: list[str] = []
+        self.register_payloads: list[dict[str, Any]] = []
+        self.ended_session_ids: list[str] = []
         self.converse_payloads: list[dict[str, Any]] = []
         self.speak_payloads: list[dict[str, Any]] = []
 
@@ -85,8 +87,12 @@ class _LocalTestHub:
                 body = json.loads(raw.decode("utf-8")) if raw else {}
 
                 if self.path == "/sessions/register":
+                    parent.register_payloads.append(body)
                     sid = body["session_id"]
                     label = body.get("label_hint") or Path(body["cwd"]).name or sid
+                    prev = parent.sessions.get(sid)
+                    req_enrolled = bool(body.get("enrolled_voice", True))
+                    enrolled = (prev["enrolled_voice"] if prev else False) or req_enrolled
                     info = {
                         "session_id": sid,
                         "cwd": body["cwd"],
@@ -95,7 +101,7 @@ class _LocalTestHub:
                         "voice_name": "en-US-AndrewMultilingualNeural",
                         "state": "idle",
                         "claude_session_id": body.get("claude_session_id"),
-                        "enrolled_voice": True,
+                        "enrolled_voice": enrolled,
                         "provider": "azure_personal_f0",
                         "compliance_reason": "test",
                         "interrupted_say": None,
@@ -104,12 +110,14 @@ class _LocalTestHub:
                         "pending_notice": None,
                     }
                     parent.sessions[sid] = info
-                    parent.active_session_id = sid
+                    if enrolled:
+                        parent.active_session_id = sid
                     self._send_json(200, info)
                     return
 
                 if self.path.startswith("/sessions/") and self.path.endswith("/end"):
                     sid = self.path.split("/")[2]
+                    parent.ended_session_ids.append(sid)
                     parent.sessions.pop(sid, None)
                     if parent.active_session_id == sid:
                         parent.active_session_id = None
@@ -395,3 +403,93 @@ async def test_mcp_bridge_timeout_chain_defaults_and_clamping(
         assert hub.converse_payloads[-1]["max_wait_sec"] == 95.0
         assert seen_timeouts[-1] == 185.0
         assert seen_timeouts[-1] < 300.0
+
+
+@pytest.mark.asyncio
+async def test_mcp_bridge_standby_registration_passes_pipe_never_downgrades_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pipe_path = r"\\.\pipe\LOCAL\cc-msg-0123456789abcdef0123456789abcdef"
+    pipe_token = "standby-secret-token-xyz"
+    monkeypatch.setenv("CODEWHISPER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "claude-tab-uuid-1")
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", pipe_path)
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", pipe_token)
+
+    spawn_called = False
+
+    def _fail_if_spawned(_cfg: CodeWhisperConfig) -> Any:
+        nonlocal spawn_called
+        spawn_called = True
+        raise AssertionError("Standby registration must never spawn a new Hub")
+
+    monkeypatch.setattr(bridge_mod, "_spawn_hub_detached", _fail_if_spawned)
+
+    cfg = CodeWhisperConfig()
+    cfg.hub.port = 19991
+    client = BridgeClient(session_id="standby-bridge-1", cwd=str(tmp_path), pid=4242, cfg=cfg)
+
+    # 1. When Hub is offline (no hub.token), standby returns False without spawning Hub
+    assert client.try_register_standby_sync() is False
+    assert spawn_called is False
+
+    token = "standby-hub-token-777"
+    with _LocalTestHub(expected_token=token) as hub:
+        (tmp_path / "hub.json").write_text(json.dumps({"port": hub.port}), encoding="utf-8")
+        (tmp_path / "hub.token").write_text(token, encoding="utf-8")
+        cfg.hub.port = hub.port
+
+        # 2. Standby thread registers with enrolled_voice=False + pipe credentials and does not spam
+        thread, stop_ev = bridge_mod._start_standby_registration_thread(
+            client,
+            unregistered_poll_sec=0.02,
+            registered_poll_sec=0.05,
+        )
+        try:
+            deadline = 50
+            while not hub.register_payloads and deadline > 0:
+                import asyncio
+
+                await asyncio.sleep(0.02)
+                deadline -= 1
+            assert len(hub.register_payloads) == 1
+            reg0 = hub.register_payloads[0]
+            assert reg0["session_id"] == "standby-bridge-1"
+            assert reg0["enrolled_voice"] is False
+            assert reg0["claude_session_id"] == "claude-tab-uuid-1"
+            assert reg0["messaging_socket"] == pipe_path
+            assert reg0["messaging_token"] == pipe_token
+            assert hub.sessions["standby-bridge-1"]["enrolled_voice"] is False
+            assert hub.active_session_id is None
+
+            # Wait briefly across another poll tick: must not spam repeated /sessions/register calls
+            import asyncio
+
+            await asyncio.sleep(0.08)
+            assert len(hub.register_payloads) == 1
+
+            # 3. Real tool call upgrades session to enrolled_voice=True
+            res = await client.voice_converse(say="Upgrading standby", expect_reply=False)
+            assert res["status"] == "spoken_only"
+            assert len(hub.register_payloads) == 2
+            assert hub.register_payloads[1]["enrolled_voice"] is True
+            assert hub.sessions["standby-bridge-1"]["enrolled_voice"] is True
+
+            # 4. Subsequent standby check never downgrades enrolled_voice back to False
+            assert client.try_register_standby_sync() is True
+            assert hub.sessions["standby-bridge-1"]["enrolled_voice"] is True
+        finally:
+            stop_ev.set()
+            thread.join(timeout=2.0)
+
+        # 5. Process exit cleanup unregisters cleanly
+        client.unregister_best_effort_sync(timeout_sec=0.5)
+        assert "standby-bridge-1" in hub.ended_session_ids
+        assert "standby-bridge-1" not in hub.sessions
+
+    # Zero stdout writes guaranteed
+    captured = capsys.readouterr()
+    assert captured.out == ""
+

@@ -286,7 +286,7 @@ async def test_local_fallback_recognize_returns_unsupported() -> None:
 
     assert res.status == "unsupported"
     assert res.provider == "local_fallback"
-    assert "sfi guard" in res.error.lower()
+    assert "offline local stt" in res.error.lower()
 
 
 @pytest.mark.asyncio
