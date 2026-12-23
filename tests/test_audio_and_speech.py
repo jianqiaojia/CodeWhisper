@@ -496,3 +496,402 @@ async def test_azure_provider_stt_timeout_releases_semaphore_and_returns_error_r
         assert calls["count"] == 2
     finally:
         release_hung.set()
+
+
+# ----------------------------------------------------------------------
+# Headphone Full-Duplex Callback Barge-In Tests
+# ----------------------------------------------------------------------
+
+
+def test_play_wav_with_barge_in_cuts_playback_and_captures_preroll_plus_speech() -> None:
+    """Loud speech after grace period cuts OutputStream promptly and captures pre-roll + utterance."""
+    long_pcm = _make_sine_pcm(duration_sec=1.5, sample_rate=16000)
+    wav_bytes = pcm_to_wav(long_pcm, sample_rate=16000, channels=1)
+
+    state: dict[str, Any] = {
+        "out_writes": 0,
+        "out_aborted": False,
+        "out_closed": False,
+        "in_aborted": False,
+        "in_closed": False,
+        "in_callback": None,
+        "feed_stop": threading.Event(),
+    }
+
+    soft_chunk = np.full((480, 1), 100, dtype="<i2")      # RMS ~0.003 (< 0.025)
+    loud_chunk = np.full((480, 1), 6000, dtype="<i2")     # RMS ~0.183 (>= 0.025)
+    silent_chunk = np.zeros((480, 1), dtype="<i2")
+
+    class _FakeOutStream:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def start(self) -> None:
+            return None
+
+        def write(self, data: np.ndarray) -> None:
+            state["out_writes"] += 1
+            time.sleep(0.015)
+
+        def abort(self) -> None:
+            state["out_aborted"] = True
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            state["out_closed"] = True
+
+    class _FakeInStream:
+        def __init__(self, **kwargs: Any) -> None:
+            state["in_callback"] = kwargs["callback"]
+            self._feeder: threading.Thread | None = None
+
+        def start(self) -> None:
+            cb = state["in_callback"]
+
+            def _feed() -> None:
+                # 2 pre-roll soft chunks during/just after grace, then 5 loud speech chunks, then silence
+                time.sleep(0.04)  # past 30ms grace
+                for chunk in (soft_chunk, soft_chunk, loud_chunk, loud_chunk, loud_chunk, loud_chunk, loud_chunk):
+                    if state["feed_stop"].is_set():
+                        return
+                    cb(chunk, 480, None, None)
+                    time.sleep(0.008)
+                for _ in range(15):
+                    if state["feed_stop"].is_set():
+                        return
+                    cb(silent_chunk, 480, None, None)
+                    time.sleep(0.01)
+
+            self._feeder = threading.Thread(target=_feed, daemon=True)
+            self._feeder.start()
+
+        def abort(self) -> None:
+            state["in_aborted"] = True
+            state["feed_stop"].set()
+
+        def stop(self) -> None:
+            state["feed_stop"].set()
+
+        def close(self) -> None:
+            state["in_closed"] = True
+
+    cfg = AudioSettings(
+        sample_rate=16000,
+        channels=1,
+        chunk_ms=30,
+        vad_energy_threshold=0.012,
+        silence_timeout_sec=0.06,
+        max_utterance_sec=2.0,
+        pre_roll_ms=60,
+        barge_in_enabled=True,
+        barge_in_energy_threshold=0.025,
+        barge_in_consecutive_chunks=3,
+        barge_in_grace_ms=30,
+    )
+    mgr = AudioDeviceManager()
+    with (
+        patch("codewhisper.speech.audio_io.sd.OutputStream", _FakeOutStream),
+        patch("codewhisper.speech.audio_io.sd.InputStream", _FakeInStream),
+        patch("codewhisper.speech.audio_io.sd.query_devices", return_value={"max_output_channels": 1}),
+    ):
+        completed, barged_wav = mgr.play_wav_with_barge_in(wav_bytes, threading.Event(), cfg)
+
+    assert completed is False
+    assert barged_wav is not None
+    assert state["out_aborted"] is True
+    assert state["out_closed"] is True
+    assert state["in_aborted"] is True
+    assert state["in_closed"] is True
+    assert state["out_writes"] < 20  # cut well before all 50 playback chunks
+
+    pcm, sr, ch = wav_to_pcm(barged_wav)
+    assert sr == 16000
+    assert ch == 1
+    samples = np.frombuffer(pcm, dtype="<i2")
+    # Pre-roll (2 soft chunks of 100) + 5 loud chunks of 6000 + trailing silence, without duplicating trigger chunks
+    assert int(np.sum(samples == 100)) == 2 * 480
+    assert int(np.sum(samples == 6000)) == 5 * 480
+
+
+def test_play_wav_with_barge_in_respects_grace_period_and_ignores_soft_noise() -> None:
+    """Loud transient during grace period and soft noise after grace do not trigger false barge-in."""
+    short_pcm = _make_sine_pcm(duration_sec=0.18, sample_rate=16000)  # 6 x 30ms chunks
+    wav_bytes = pcm_to_wav(short_pcm, sample_rate=16000, channels=1)
+
+    loud_chunk = np.full((480, 1), 10000, dtype="<i2")
+    soft_chunk = np.full((480, 1), 200, dtype="<i2")  # RMS ~0.006 < 0.025
+    in_aborted = {"flag": False}
+
+    class _FakeOutStream:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            return None
+
+        def write(self, data: np.ndarray) -> None:
+            time.sleep(0.015)
+
+        def abort(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _FakeInStream:
+        def __init__(self, **kwargs: Any) -> None:
+            self._cb = kwargs["callback"]
+
+        def start(self) -> None:
+            # Push 5 loud chunks immediately during the 80ms grace window, then soft noise
+            for _ in range(5):
+                self._cb(loud_chunk, 480, None, None)
+
+            def _soft_later() -> None:
+                time.sleep(0.09)
+                for _ in range(5):
+                    self._cb(soft_chunk, 480, None, None)
+                    time.sleep(0.005)
+
+            threading.Thread(target=_soft_later, daemon=True).start()
+
+        def abort(self) -> None:
+            in_aborted["flag"] = True
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    cfg = AudioSettings(
+        chunk_ms=30,
+        barge_in_enabled=True,
+        barge_in_energy_threshold=0.025,
+        barge_in_consecutive_chunks=3,
+        barge_in_grace_ms=80,
+    )
+    mgr = AudioDeviceManager()
+    with (
+        patch("codewhisper.speech.audio_io.sd.OutputStream", _FakeOutStream),
+        patch("codewhisper.speech.audio_io.sd.InputStream", _FakeInStream),
+        patch("codewhisper.speech.audio_io.sd.query_devices", return_value={"max_output_channels": 1}),
+    ):
+        completed, barged_wav = mgr.play_wav_with_barge_in(wav_bytes, threading.Event(), cfg)
+
+    assert completed is True
+    assert barged_wav is None
+    assert in_aborted["flag"] is True
+
+
+def test_play_wav_with_barge_in_aborts_cleanly_on_external_stop_event() -> None:
+    """External stop_event during playback or mid-barge-in capture discards partial audio and returns (False, None)."""
+    long_pcm = _make_sine_pcm(duration_sec=1.2, sample_rate=16000)
+    wav_bytes = pcm_to_wav(long_pcm, sample_rate=16000, channels=1)
+    loud_chunk = np.full((480, 1), 7000, dtype="<i2")
+    stop_event = threading.Event()
+    out_aborted = {"flag": False}
+
+    class _FakeOutStream:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            return None
+
+        def write(self, data: np.ndarray) -> None:
+            time.sleep(0.015)
+
+        def abort(self) -> None:
+            out_aborted["flag"] = True
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _FakeInStream:
+        def __init__(self, **kwargs: Any) -> None:
+            self._cb = kwargs["callback"]
+
+        def start(self) -> None:
+            def _feed_and_stop() -> None:
+                time.sleep(0.03)
+                # Trigger barge-in capture, then fire external stop_event mid-capture
+                for _ in range(4):
+                    self._cb(loud_chunk, 480, None, None)
+                    time.sleep(0.005)
+                time.sleep(0.02)
+                stop_event.set()
+
+            threading.Thread(target=_feed_and_stop, daemon=True).start()
+
+        def abort(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    cfg = AudioSettings(
+        chunk_ms=30,
+        silence_timeout_sec=1.5,
+        max_utterance_sec=5.0,
+        barge_in_enabled=True,
+        barge_in_energy_threshold=0.025,
+        barge_in_consecutive_chunks=3,
+        barge_in_grace_ms=10,
+    )
+    mgr = AudioDeviceManager()
+    with (
+        patch("codewhisper.speech.audio_io.sd.OutputStream", _FakeOutStream),
+        patch("codewhisper.speech.audio_io.sd.InputStream", _FakeInStream),
+        patch("codewhisper.speech.audio_io.sd.query_devices", return_value={"max_output_channels": 1}),
+    ):
+        completed, barged_wav = mgr.play_wav_with_barge_in(wav_bytes, stop_event, cfg)
+
+    assert completed is False
+    assert barged_wav is None
+    assert out_aborted["flag"] is True
+
+
+def test_play_wav_with_barge_in_falls_back_gracefully_on_input_open_error_and_disabled_flag() -> None:
+    """If InputStream raises PortAudioError, playback still finishes cleanly; barge_in_enabled=False delegates."""
+    wav_bytes = generate_chime_wav(duration_ms=60)
+    writes = {"count": 0}
+    reinit_calls: list[str] = []
+
+    class _FakeOutStream:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _FakeOutStream:
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            return None
+
+        def start(self) -> None:
+            return None
+
+        def write(self, data: np.ndarray) -> None:
+            writes["count"] += 1
+
+        def abort(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    mgr = AudioDeviceManager()
+
+    # Case 1: InputStream fails to open -> output-only playback still finishes without PortAudio re-init
+    cfg_on = AudioSettings(chunk_ms=30, barge_in_enabled=True)
+    with (
+        patch("codewhisper.speech.audio_io.sd.OutputStream", _FakeOutStream),
+        patch("codewhisper.speech.audio_io.sd.InputStream", side_effect=sd.PortAudioError("Mic busy")),
+        patch("codewhisper.speech.audio_io.sd.query_devices", return_value={"max_output_channels": 1}),
+        patch("codewhisper.speech.audio_io.sd._terminate", side_effect=lambda: reinit_calls.append("term")),
+    ):
+        completed, barged_wav = mgr.play_wav_with_barge_in(wav_bytes, threading.Event(), cfg_on)
+
+    assert completed is True
+    assert barged_wav is None
+    assert writes["count"] > 0
+    assert reinit_calls == []  # Never re-initialized PortAudio on a healthy speaker!
+
+    # Case 2: barge_in_enabled=False delegates directly to play_wav_interruptible (never opens InputStream)
+    cfg_off = AudioSettings(chunk_ms=30, barge_in_enabled=False)
+    in_mock = MagicMock()
+    with (
+        patch("codewhisper.speech.audio_io.sd.OutputStream", _FakeOutStream),
+        patch("codewhisper.speech.audio_io.sd.InputStream", in_mock),
+        patch("codewhisper.speech.audio_io.sd.query_devices", return_value={"max_output_channels": 1}),
+    ):
+        completed2, barged_wav2 = mgr.play_wav_with_barge_in(wav_bytes, threading.Event(), cfg_off)
+
+    assert completed2 is True
+    assert barged_wav2 is None
+    assert in_mock.call_count == 0
+
+
+def test_play_wav_with_barge_in_grace_uses_capture_timestamp_not_drain_time() -> None:
+    """Loud chunks captured DURING grace_sec must not trigger barge-in even if drained AFTER grace_sec."""
+    short_pcm = _make_sine_pcm(duration_sec=0.18, sample_rate=16000)  # 6 x 30ms chunks
+    wav_bytes = pcm_to_wav(short_pcm, sample_rate=16000, channels=1)
+
+    loud_chunk = np.full((480, 1), 12000, dtype="<i2")
+    cb_holder: dict[str, Any] = {"cb": None, "writes": 0}
+
+    class _SlowFirstWriteOutStream:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            return None
+
+        def write(self, data: np.ndarray) -> None:
+            cb_holder["writes"] += 1
+            if cb_holder["writes"] == 1:
+                # Immediately capture 4 loud chunks during the 50ms grace window (at t ~ 0-5ms),
+                # then stall write() past grace_sec (80ms) so _drain_pending_input() runs AFTER grace_sec.
+                cb = cb_holder["cb"]
+                for _ in range(4):
+                    cb(loud_chunk, 480, None, None)
+                time.sleep(0.08)
+            else:
+                time.sleep(0.005)
+
+        def abort(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _DelayedDrainInStream:
+        def __init__(self, **kwargs: Any) -> None:
+            cb_holder["cb"] = kwargs["callback"]
+
+        def start(self) -> None:
+            return None
+
+        def abort(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    cfg = AudioSettings(
+        chunk_ms=30,
+        barge_in_enabled=True,
+        barge_in_energy_threshold=0.025,
+        barge_in_consecutive_chunks=3,
+        barge_in_grace_ms=50,
+    )
+    mgr = AudioDeviceManager()
+    with (
+        patch("codewhisper.speech.audio_io.sd.OutputStream", _SlowFirstWriteOutStream),
+        patch("codewhisper.speech.audio_io.sd.InputStream", _DelayedDrainInStream),
+        patch("codewhisper.speech.audio_io.sd.query_devices", return_value={"max_output_channels": 1}),
+    ):
+        completed, barged_wav = mgr.play_wav_with_barge_in(wav_bytes, threading.Event(), cfg)
+
+    assert completed is True
+    assert barged_wav is None

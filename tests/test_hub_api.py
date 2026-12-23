@@ -316,3 +316,140 @@ def test_windows_mutex_kernel32_64bit_ctypes_prototypes() -> None:
         assert m3.acquire() is True
     finally:
         m3.release()
+
+
+def test_control_vscode_focus_endpoint_and_status_wire_contract() -> None:
+    token = "tok-companion-wire-contract"
+    client, _engine, _flag = _make_client(token=token)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # Register two sessions in the same workspace
+    assert (
+        client.post(
+            "/sessions/register",
+            headers=auth,
+            json={"session_id": "s-tab1", "cwd": r"C:\Personal\CodeWhisper"},
+        ).status_code
+        == 200
+    )
+
+    # POST /control/vscode-focus requires auth and rejects Origin
+    assert (
+        client.post(
+            "/control/vscode-focus",
+            json={"window_id": "w1", "window_focused": True},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/control/vscode-focus",
+            headers={**auth, "Origin": "https://evil.example"},
+            json={"window_id": "w1", "window_focused": True},
+        ).status_code
+        == 403
+    )
+
+    # Valid companion focus update with Claude visible
+    r_vis = client.post(
+        "/control/vscode-focus",
+        headers=auth,
+        json={
+            "window_id": "win-abc",
+            "workspace_path": r"C:\Personal\CodeWhisper",
+            "workspace_name": "CodeWhisper",
+            "window_focused": True,
+            "has_claude_tabs": True,
+            "claude_visible": True,
+            "active_claude_tab_label": "claude-voice",
+            "visible_claude_tabs": ["claude-voice"],
+            "all_claude_tab_labels": ["claude-voice", "other-tab"],
+            "overlay_suppressed": True,
+        },
+    )
+    assert r_vis.status_code == 200
+    body_vis = r_vis.json()
+    assert body_vis == {
+        "ok": True,
+        "active_session_id": "s-tab1",
+        "paused": False,
+        "paused_non_vscode": False,
+        "paused_hidden_claude": False,
+        "companion_connected": True,
+    }
+
+    # GET /status exposes all Frozen Wire Contract fields + session.tab_label
+    r_st = client.get("/status", headers=auth)
+    assert r_st.status_code == 200
+    st = r_st.json()
+    assert st["paused_hidden_claude"] is False
+    assert st["paused"] is False
+    assert st["companion_connected"] is True
+    assert st["overlay_suppressed"] is True
+    assert st["sessions"][0]["tab_label"] == "claude-voice"
+
+    # Covering Claude tab pauses via paused_hidden_claude
+    r_cov = client.post(
+        "/control/vscode-focus",
+        headers=auth,
+        json={
+            "window_id": "win-abc",
+            "workspace_path": r"C:\Personal\CodeWhisper",
+            "workspace_name": "CodeWhisper",
+            "window_focused": True,
+            "has_claude_tabs": True,
+            "claude_visible": False,
+            "active_claude_tab_label": "claude-voice",
+            "visible_claude_tabs": [],
+            "all_claude_tab_labels": ["claude-voice", "other-tab"],
+            "overlay_suppressed": True,
+        },
+    )
+    assert r_cov.status_code == 200
+    assert r_cov.json()["paused_hidden_claude"] is True
+    assert r_cov.json()["paused"] is True
+
+    # /control/focus returns backward-compatible fields + focused/session for companion
+    r_foc = client.post("/control/focus", headers=auth, json={"target": "s-tab1"})
+    assert r_foc.status_code == 200
+    foc = r_foc.json()
+    assert foc["focused"] is True
+    assert foc["active_session_id"] == "s-tab1"
+    assert foc["session"]["session_id"] == "s-tab1"
+
+
+def test_cli_install_claude_upgrades_mcp_tool_timeout_to_300000(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    import json
+    from pathlib import Path
+
+    from codewhisper import cli
+
+    fake_home = Path(tmp_path)
+    claude_dir = fake_home / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = claude_dir / "settings.json"
+
+    # Pre-existing settings with old 180000 timeout must be upgraded to "300000"
+    settings_path.write_text(
+        json.dumps({"env": {"MCP_TOOL_TIMEOUT": "180000"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: fake_home))
+
+    rc = cli.main(["install-claude"])
+    assert rc == 0
+    updated = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert updated["env"]["MCP_TOOL_TIMEOUT"] == "300000"
+
+    # Higher custom timeout (e.g. "600000") is preserved without downgrading
+    settings_path.write_text(
+        json.dumps({"env": {"MCP_TOOL_TIMEOUT": "600000"}}),
+        encoding="utf-8",
+    )
+    rc2 = cli.main(["install-claude"])
+    assert rc2 == 0
+    preserved = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert preserved["env"]["MCP_TOOL_TIMEOUT"] == "600000"

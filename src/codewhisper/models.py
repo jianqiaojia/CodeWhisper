@@ -69,6 +69,7 @@ class SessionInfo(BaseModel):
     last_seen_ts: float = 0.0
     last_converse_ts: float = 0.0
     pending_notice: str | None = None
+    tab_label: str = ""
 
 
 class ConverseRequest(BaseModel):
@@ -79,7 +80,7 @@ class ConverseRequest(BaseModel):
     expect_reply: bool = True
     language: str = "auto"  # auto | en-US | zh-CN
     coach_mode: bool = False
-    max_wait_sec: float = Field(default=45.0, ge=5.0, le=120.0)
+    max_wait_sec: float = Field(default=180.0, ge=5.0, le=210.0)
     claude_session_id: str | None = None
     # Optional test-only audio override (base64 WAV bytes) for deterministic tests
     test_audio_wav_b64: str | None = None
@@ -134,6 +135,19 @@ class FocusEvent(BaseModel):
     is_overlay: bool = False
 
 
+class VSCodeFocusRequest(BaseModel):
+    window_id: str
+    workspace_path: str = ""
+    workspace_name: str = ""
+    window_focused: bool = False
+    has_claude_tabs: bool = False
+    claude_visible: bool = False
+    active_claude_tab_label: str = ""
+    visible_claude_tabs: list[str] = Field(default_factory=list)
+    all_claude_tab_labels: list[str] = Field(default_factory=list)
+    overlay_suppressed: bool = True
+
+
 class HubStatusResponse(BaseModel):
     version: str
     pid: int
@@ -141,6 +155,10 @@ class HubStatusResponse(BaseModel):
     muted: bool
     follow_focus: bool
     paused_non_vscode: bool
+    paused_hidden_claude: bool = False
+    paused: bool = False
+    companion_connected: bool = False
+    overlay_suppressed: bool = False
     active_session_id: str | None
     pinned_session_id: str | None
     foreground_title: str = ""

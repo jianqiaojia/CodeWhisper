@@ -21,6 +21,7 @@ from codewhisper.models import (
     SessionState,
     SpeechProviderKind,
     StopHookRequest,
+    VSCodeFocusRequest,
 )
 from codewhisper.speech.audio_io import generate_chime_wav
 from codewhisper.speech.base import SpeechProvider
@@ -268,6 +269,7 @@ async def test_state1_speaking_interruption_preserves_interrupted_say() -> None:
 
     resp = await task
     assert resp.status == "paused"
+    assert engine.sessions["s-cw"].state == SessionState.IDLE
     assert audio.play_interrupted == 1
 
 
@@ -847,4 +849,1114 @@ async def test_overlay_snapshot_thread_safety_and_pin_signature() -> None:
     )
     assert sig_after != sig_before
     overlay.stop()
+    await engine.shutdown()
+
+
+# ----------------------------------------------------------------------
+# Barge-In, Unified 180s Pause-on-Interrupt & VS Code Companion Tests
+# ----------------------------------------------------------------------
+
+
+class BargeInFakeAudioManager(FakeAudioManager):
+    """Fake audio manager that also implements play_wav_with_barge_in."""
+
+    def __init__(self, barge_wav: bytes | None = None) -> None:
+        super().__init__()
+        self.barge_wav = barge_wav
+        self.barge_calls: int = 0
+
+    def play_wav_with_barge_in(
+        self,
+        wav_bytes: bytes,
+        stop_event: threading.Event,
+        cfg: AudioSettings,
+    ) -> tuple[bool, bytes | None]:
+        _ = wav_bytes, cfg
+        self.barge_calls += 1
+        self.play_calls += 1
+        self.play_started.set()
+        if self.block_play:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if stop_event.is_set():
+                    self.play_interrupted += 1
+                    return False, None
+                time.sleep(0.01)
+        if stop_event.is_set():
+            self.play_interrupted += 1
+            return False, None
+        if self.barge_wav is not None:
+            return False, self.barge_wav
+        return True, None
+
+
+@pytest.mark.asyncio
+async def test_converse_barge_in_skips_record_utterance_and_feeds_stt_directly() -> None:
+    cfg = _make_config()
+    cfg.audio.barge_in_enabled = True
+    barge_wav = generate_chime_wav(freq_hz=660.0, duration_ms=50)
+    audio = BargeInFakeAudioManager(barge_wav=barge_wav)
+    seen_wavs: list[bytes] = []
+
+    class _CapturingSpeechProvider(FakeSpeechProvider):
+        async def recognize_wav(
+            self,
+            wav_bytes: bytes,
+            *,
+            language: str = "auto",
+            coach_mode: bool = False,
+        ) -> RecognitionResult:
+            seen_wavs.append(wav_bytes)
+            return await super().recognize_wav(wav_bytes, language=language, coach_mode=coach_mode)
+
+    azure = _CapturingSpeechProvider(transcripts=["stop and run tests instead"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    resp = await engine.converse(
+        ConverseRequest(
+            session_id="s-cw",
+            cwd=r"C:\Personal\CodeWhisper",
+            say="Let me explain the entire architecture in detail.",
+            expect_reply=True,
+        )
+    )
+    assert resp.status == "ok"
+    assert resp.transcript == "stop and run tests instead"
+    assert audio.barge_calls == 1
+    assert audio.record_calls == 0  # skipped record_utterance!
+    assert seen_wavs == [barge_wav]
+    assert engine.sessions["s-cw"].state == SessionState.BUSY
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_manual_mute_parks_listening_and_auto_resumes_on_unmute() -> None:
+    cfg = _make_config()
+    audio = FakeAudioManager()
+    audio.block_record = True
+    azure = FakeSpeechProvider(transcripts=["resume work after coffee"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    task = asyncio.create_task(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Ready when you are.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    for _ in range(100):
+        if audio.record_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert engine.sessions["s-cw"].state == SessionState.LISTENING
+
+    # Manual mute parks the session instead of terminating it
+    assert engine.toggle_mute(True) is True
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert engine.sessions["s-cw"].state == SessionState.PARKED
+    assert engine._tts_queue.empty()  # waiting notices suppressed while muted
+
+    # Unmuting within lease auto-resumes listening seamlessly
+    audio.block_record = False
+    assert engine.toggle_mute(False) is False
+    resp = await asyncio.wait_for(task, timeout=2.0)
+    assert resp.status == "ok"
+    assert resp.transcript == "resume work after coffee"
+    assert len(azure.synthesized) == 1  # already spoke before mute
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mute_on_entry_expect_reply_parks_vs_speak_only_returns_immediately_and_timeout() -> None:
+    cfg = _make_config()
+    audio = FakeAudioManager()
+    azure = FakeSpeechProvider(transcripts=["woke up from mute"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+    engine.toggle_mute(True)
+
+    # 1. expect_reply=False while muted returns muted immediately (never hangs)
+    r_speak_only = await engine.converse(
+        ConverseRequest(
+            session_id="s-cw",
+            cwd=r"C:\Personal\CodeWhisper",
+            say="Quick ping.",
+            expect_reply=False,
+        )
+    )
+    assert r_speak_only.status == "muted"
+
+    # 2. expect_reply=True while muted parks and wakes on unmute
+    t_parked = asyncio.create_task(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Welcome back.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert not t_parked.done()
+    assert engine.sessions["s-cw"].state == SessionState.PARKED
+    assert engine._tts_queue.empty()  # waiting notice suppressed while muted
+
+    engine.toggle_mute(False)
+    r_woke = await asyncio.wait_for(t_parked, timeout=2.0)
+    assert r_woke.status == "ok"
+    assert r_woke.transcript == "woke up from mute"
+
+    # 3. Timeout while muted returns status="muted" with should_retry=False
+    engine.toggle_mute(True)
+    req_short = ConverseRequest.model_construct(
+        session_id="s-cw",
+        cwd=r"C:\Personal\CodeWhisper",
+        say="Still muted.",
+        grammar_tip="",
+        expect_reply=True,
+        language="auto",
+        coach_mode=False,
+        max_wait_sec=0.12,
+        claude_session_id=None,
+        test_audio_wav_b64=None,
+    )
+    r_timeout = await engine.converse(req_short)
+    assert r_timeout.status == "muted"
+    assert r_timeout.should_retry is False
+    assert "timeout" in r_timeout.hint.lower()
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_voice_command_pause_voice_parks_and_resumes_on_unmute() -> None:
+    cfg = _make_config()
+    audio = FakeAudioManager()
+    azure = FakeSpeechProvider(transcripts=["pause voice", "continue refactoring"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    task = asyncio.create_task(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Starting turn.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    for _ in range(100):
+        if engine.muted and engine.sessions["s-cw"].state == SessionState.PARKED:
+            break
+        await asyncio.sleep(0.01)
+
+    assert engine.muted is True
+    assert engine.sessions["s-cw"].state == SessionState.PARKED
+    assert not task.done()
+
+    # Unmuting resumes listening without re-speaking initial TTS
+    engine.toggle_mute(False)
+    resp = await asyncio.wait_for(task, timeout=2.0)
+    assert resp.status == "ok"
+    assert resp.transcript == "continue refactoring"
+    assert len(azure.synthesized) == 1
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tts_interruption_resume_brief_focus_replays_vs_manual_mute_skips_to_listening() -> None:
+    # Case A: Brief focus interruption (< 15s) replays pending_say once on return
+    cfg_a = _make_config()
+    audio_a = BargeInFakeAudioManager()
+    audio_a.block_play = True
+    azure_a = FakeSpeechProvider(transcripts=["heard the replay"])
+    engine_a = VoiceHubEngine(
+        cfg_a,
+        azure_provider=azure_a,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio_a,
+    )
+    engine_a.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine_a.register_session(RegisterSessionRequest(session_id="s-f", cwd=r"C:\Personal\F"))
+    engine_a.pin_session("s-cw")
+
+    t_a = asyncio.create_task(
+        engine_a.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Important deployment update.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    for _ in range(100):
+        if audio_a.play_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+
+    engine_a.on_focus_event(
+        FocusEvent(hwnd=30, title="notes.md - F - Visual Studio Code", is_vscode=True, workspace_name="F")
+    )
+    await asyncio.sleep(0.04)
+    assert engine_a.sessions["s-cw"].interrupted_say == "Important deployment update."
+
+    # Return quickly (< 15s) -> replays TTS once
+    audio_a.block_play = False
+    engine_a.on_focus_event(
+        FocusEvent(hwnd=10, title="a.py - CodeWhisper - Visual Studio Code", is_vscode=True, workspace_name="CodeWhisper")
+    )
+    resp_a = await asyncio.wait_for(t_a, timeout=2.0)
+    assert resp_a.status == "ok"
+    assert resp_a.transcript == "heard the replay"
+    # Initial TTS + brief-interrupt replay of the original message both occurred
+    replayed_main = [text for text, _ in azure_a.synthesized if text == "Important deployment update."]
+    assert len(replayed_main) == 2
+    await engine_a.shutdown()
+
+    # Case B: Long pause (>= replay cutoff) skips stale TTS replay on return while preserving interrupted_say
+    cfg_long = _make_config()
+    audio_long = BargeInFakeAudioManager()
+    audio_long.block_play = True
+    azure_long = FakeSpeechProvider(transcripts=["after long pause"])
+    engine_long = VoiceHubEngine(
+        cfg_long,
+        azure_provider=azure_long,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio_long,
+    )
+    engine_long._replay_cutoff_sec = 0.05
+    engine_long.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine_long.register_session(RegisterSessionRequest(session_id="s-f", cwd=r"C:\Personal\F"))
+    engine_long.pin_session("s-cw")
+
+    t_long = asyncio.create_task(
+        engine_long.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Stale message after long break.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    for _ in range(100):
+        if audio_long.play_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+
+    engine_long.on_focus_event(
+        FocusEvent(hwnd=30, title="notes.md - F - Visual Studio Code", is_vscode=True, workspace_name="F")
+    )
+    await asyncio.sleep(0.08)  # exceed 0.05s replay cutoff
+    audio_long.block_play = False
+    engine_long.on_focus_event(
+        FocusEvent(hwnd=10, title="a.py - CodeWhisper - Visual Studio Code", is_vscode=True, workspace_name="CodeWhisper")
+    )
+    resp_long = await asyncio.wait_for(t_long, timeout=2.0)
+    assert resp_long.status == "ok"
+    assert resp_long.transcript == "after long pause"
+    replayed_long = [text for text, _ in azure_long.synthesized if text == "Stale message after long break."]
+    assert len(replayed_long) == 1  # skipped stale replay after >= cutoff pause
+    assert engine_long.sessions["s-cw"].interrupted_say == "Stale message after long break."
+    await engine_long.shutdown()
+
+    # Case C: Manual mute interruption during TTS preserves interrupted_say AND jumps straight to LISTENING on unmute
+    cfg_b = _make_config()
+    audio_b = BargeInFakeAudioManager()
+    audio_b.block_play = True
+    azure_b = FakeSpeechProvider(transcripts=["skip straight to listening"])
+    engine_b = VoiceHubEngine(
+        cfg_b,
+        azure_provider=azure_b,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio_b,
+    )
+    engine_b.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine_b.pin_session("s-cw")
+
+    t_b = asyncio.create_task(
+        engine_b.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Long explanation interrupted manually.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    for _ in range(100):
+        if audio_b.play_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+
+    engine_b.toggle_mute(True)
+    await asyncio.sleep(0.05)
+    assert engine_b.sessions["s-cw"].state == SessionState.PARKED
+    assert engine_b.sessions["s-cw"].interrupted_say == "Long explanation interrupted manually."
+
+    audio_b.block_play = False
+    engine_b.toggle_mute(False)
+    resp_b = await asyncio.wait_for(t_b, timeout=2.0)
+    assert resp_b.status == "ok"
+    assert resp_b.transcript == "skip straight to listening"
+    assert len(azure_b.synthesized) == 1  # did NOT replay stale audio after manual mute!
+    assert engine_b.sessions["s-cw"].interrupted_say == "Long explanation interrupted manually."
+    await engine_b.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_vscode_companion_split_screen_covered_tab_sidebar_and_overlay_suppression() -> None:
+    cfg = _make_config()
+    audio = FakeAudioManager()
+    audio.block_record = True
+    azure = FakeSpeechProvider(transcripts=["back from covered tab"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    # 1. Left code / right Claude split (claude_visible=True) -> stays active, companion connected, overlay suppressed
+    ack1 = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-1",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="claude-voice",
+            visible_claude_tabs=["claude-voice"],
+            all_claude_tab_labels=["claude-voice"],
+            overlay_suppressed=True,
+        )
+    )
+    assert ack1["ok"] is True
+    assert ack1["paused"] is False
+    assert ack1["paused_hidden_claude"] is False
+    assert ack1["companion_connected"] is True
+    assert ack1["active_session_id"] == "s-cw"
+    st1 = engine.get_status()
+    assert st1.companion_connected is True
+    assert st1.overlay_suppressed is True
+    assert st1.paused is False
+
+    # Start converse turn -> enters LISTENING
+    task = asyncio.create_task(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Listening.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    for _ in range(100):
+        if audio.record_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert engine.sessions["s-cw"].state == SessionState.LISTENING
+
+    # 2. Covered Claude tab (has_claude_tabs=True, claude_visible=False) -> pauses & parks cleanly
+    ack2 = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-1",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=False,
+            active_claude_tab_label="claude-voice",
+            visible_claude_tabs=[],
+            all_claude_tab_labels=["claude-voice"],
+            overlay_suppressed=True,
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert ack2["paused_hidden_claude"] is True
+    assert ack2["paused"] is True
+    assert engine.sessions["s-cw"].state == SessionState.PARKED
+    assert engine._tts_queue.empty()  # waiting notices suppressed while hidden
+
+    # Win32 FocusWatcher is_vscode=True while companion is fresh MUST NOT clobber paused_hidden_claude!
+    engine.on_focus_event(
+        FocusEvent(hwnd=10, title="server.py - CodeWhisper - Visual Studio Code", is_vscode=True, workspace_name="CodeWhisper")
+    )
+    assert engine.paused_hidden_claude is True
+
+    # 3. Uncovering Claude tab auto-resumes listening
+    audio.block_record = False
+    ack3 = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-1",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="claude-voice",
+            visible_claude_tabs=["claude-voice"],
+            all_claude_tab_labels=["claude-voice"],
+            overlay_suppressed=True,
+        )
+    )
+    assert ack3["paused_hidden_claude"] is False
+    resp = await asyncio.wait_for(task, timeout=2.0)
+    assert resp.status == "ok"
+    assert resp.transcript == "back from covered tab"
+
+    # 4. Sidebar-only window (has_claude_tabs=False, window_focused=True) stays active (not paused)
+    ack4 = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-1",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=False,
+            claude_visible=False,
+            overlay_suppressed=True,
+        )
+    )
+    assert ack4["paused_hidden_claude"] is False
+    assert ack4["paused"] is False
+    assert ack4["active_session_id"] == "s-cw"
+
+    # 5. Win32 is_vscode=False STILL immediately sets paused_non_vscode even when companion is fresh
+    engine.on_focus_event(FocusEvent(hwnd=55, title="Microsoft Edge", is_vscode=False))
+    assert engine.paused_non_vscode is True
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_vscode_companion_multi_window_blur_debounce_and_stale_recovery() -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+    engine._blur_debounce_sec = 0.08
+    engine._companion_ttl_sec = 0.12
+
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.register_session(RegisterSessionRequest(session_id="s-f", cwd=r"C:\Personal\F"))
+
+    # Window A focused
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-a",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="cw-tab",
+            all_claude_tab_labels=["cw-tab"],
+        )
+    )
+    assert engine.active_session_id == "s-cw"
+    assert engine.paused_non_vscode is False
+
+    # Window A blurs, then Window B focuses 20ms later (within 80ms debounce) -> NEVER falsely pauses!
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-a",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=False,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="cw-tab",
+            all_claude_tab_labels=["cw-tab"],
+        )
+    )
+    assert engine.paused_non_vscode is False
+    await asyncio.sleep(0.02)
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-b",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="f-tab",
+            all_claude_tab_labels=["f-tab"],
+        )
+    )
+    await asyncio.sleep(0.10)  # past debounce period -> timer must have been canceled
+    assert engine.paused_non_vscode is False
+    assert engine.active_session_id == "s-f"
+
+    # When ALL windows genuinely blur and stay blurred past debounce -> pauses non-VS-Code
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-b",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=False,
+            has_claude_tabs=True,
+            claude_visible=False,
+        )
+    )
+    await asyncio.sleep(0.11)
+    assert engine.paused_non_vscode is True
+
+    # Hidden Claude tab clears automatically if companion heartbeat goes stale (> TTL)
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-b",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=False,
+            overlay_suppressed=True,
+        )
+    )
+    assert engine.paused_hidden_claude is True
+    assert engine.get_status().overlay_suppressed is True
+
+    await asyncio.sleep(0.16)
+    st_stale = engine.get_status()
+    assert st_stale.companion_connected is False
+    assert st_stale.overlay_suppressed is False
+    assert st_stale.paused_hidden_claude is False
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_vscode_companion_multi_tab_same_workspace_binding_unenrolled_and_rename() -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    # Register Tab A while user is on "Tab A" in workspace F
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab A",
+            visible_claude_tabs=["Tab A"],
+            all_claude_tab_labels=["Tab A", "Tab B", "Tab C"],
+        )
+    )
+    s_a = engine.register_session(RegisterSessionRequest(session_id="sess-a", cwd=r"C:\Personal\F"))
+    assert s_a.tab_label == "Tab A"
+
+    # Switch to Tab B and register sess-b -> binds "Tab B" without stealing "Tab A"
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab B",
+            visible_claude_tabs=["Tab B"],
+            all_claude_tab_labels=["Tab A", "Tab B", "Tab C"],
+        )
+    )
+    s_b = engine.register_session(RegisterSessionRequest(session_id="sess-b", cwd=r"C:\Personal\F"))
+    assert s_b.tab_label == "Tab B"
+    assert engine.sessions["sess-a"].tab_label == "Tab A"
+
+    # Switching between Tab A and Tab B routes active_session_id accurately
+    ack_a = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab A",
+            visible_claude_tabs=["Tab A"],
+            all_claude_tab_labels=["Tab A", "Tab B", "Tab C"],
+        )
+    )
+    assert ack_a["active_session_id"] == "sess-a"
+
+    ack_b = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab B",
+            visible_claude_tabs=["Tab B"],
+            all_claude_tab_labels=["Tab A", "Tab B", "Tab C"],
+        )
+    )
+    assert ack_b["active_session_id"] == "sess-b"
+
+    # Switching to unenrolled Tab C pauses enrolled tabs (active_session_id=None) instead of falsely listening!
+    ack_c = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab C",
+            visible_claude_tabs=["Tab C"],
+            all_claude_tab_labels=["Tab A", "Tab B", "Tab C"],
+        )
+    )
+    assert ack_c["active_session_id"] is None
+    assert engine.sessions["sess-a"].tab_label == "Tab A"
+    assert engine.sessions["sess-b"].tab_label == "Tab B"
+
+    # Rename detection: return to Tab A, then Tab A is renamed to "Tab A Renamed" (old label disappears)
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab A",
+            visible_claude_tabs=["Tab A"],
+            all_claude_tab_labels=["Tab A", "Tab B", "Tab C"],
+        )
+    )
+    assert engine.active_session_id == "sess-a"
+
+    ack_renamed = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab A Renamed",
+            visible_claude_tabs=["Tab A Renamed"],
+            all_claude_tab_labels=["Tab A Renamed", "Tab B", "Tab C"],
+        )
+    )
+    assert ack_renamed["active_session_id"] == "sess-a"
+    assert engine.sessions["sess-a"].tab_label == "Tab A Renamed"
+    assert engine.sessions["sess-b"].tab_label == "Tab B"
+    await engine.shutdown()
+
+
+def test_overlay_companion_suppression_and_hidden_claude_status_text() -> None:
+    from codewhisper.hub.overlay import VoiceHubOverlay
+
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+    overlay = VoiceHubOverlay(engine, enabled=False)
+
+    class _FakeRoot:
+        def __init__(self) -> None:
+            self.actions: list[str] = []
+            self.attrs: list[tuple[str, Any]] = []
+
+        def withdraw(self) -> None:
+            self.actions.append("withdraw")
+
+        def deiconify(self) -> None:
+            self.actions.append("deiconify")
+
+        def attributes(self, name: str, value: Any) -> None:
+            self.attrs.append((name, value))
+
+    root = _FakeRoot()
+    overlay._sync_companion_visibility(root, True)
+    overlay._sync_companion_visibility(root, True)  # idempotent
+    overlay._sync_companion_visibility(root, False)
+    overlay._sync_companion_visibility(root, False)  # idempotent
+    assert root.actions == ["withdraw", "deiconify"]
+    assert root.attrs == [("-topmost", True)]
+
+    # With an active companion reporting hidden Claude (overlay_suppressed=False), overlay shows hidden status
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-overlay-test",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=False,
+            overlay_suppressed=False,
+        )
+    )
+    st = engine.get_status()
+    assert st.paused_hidden_claude is True
+    assert st.overlay_suppressed is False
+    assert overlay._format_status_text(st) == "[Paused: Claude hidden]"
+
+
+@pytest.mark.asyncio
+async def test_win32_non_vscode_clears_cached_window_focused_and_unfocused_heartbeat_cannot_unpause() -> None:
+    cfg = _make_config()
+    audio = FakeAudioManager()
+    audio.block_record = True
+    azure = FakeSpeechProvider(transcripts=["only after returning to vscode"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.register_session(RegisterSessionRequest(session_id="s-f", cwd=r"C:\Personal\F"))
+
+    # Window A is focused, Window B is unfocused
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-a",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="cw-tab",
+            all_claude_tab_labels=["cw-tab"],
+        )
+    )
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-b",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=False,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="f-tab",
+            all_claude_tab_labels=["f-tab"],
+        )
+    )
+    assert engine.active_session_id == "s-cw"
+    assert engine._vscode_windows["win-a"].window_focused is True
+
+    # Start converse on s-cw -> enters LISTENING
+    task = asyncio.create_task(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Waiting.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+    for _ in range(100):
+        if audio.record_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert engine.sessions["s-cw"].state == SessionState.LISTENING
+
+    # User Alt-Tabs to Microsoft Edge -> Win32 reports non-VS-Code immediately
+    engine.on_focus_event(FocusEvent(hwnd=99, title="Microsoft Edge", is_vscode=False))
+    await asyncio.sleep(0.04)
+    assert engine.paused_non_vscode is True
+    assert engine.sessions["s-cw"].state == SessionState.PARKED
+    assert all(not w.window_focused for w in engine._vscode_windows.values())
+
+    # Background unfocused heartbeat from Window B MUST NOT unpause or wake s-cw
+    ack_bg = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-b",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=False,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="f-tab",
+            all_claude_tab_labels=["f-tab"],
+        )
+    )
+    await asyncio.sleep(0.04)
+    assert ack_bg["paused_non_vscode"] is True
+    assert engine.paused_non_vscode is True
+    assert engine.sessions["s-cw"].state == SessionState.PARKED
+    assert not task.done()
+
+    # Even if a stale window_focused=True existed in cache, an unfocused heartbeat MUST NEVER clear paused_non_vscode
+    engine._vscode_windows["win-a"].window_focused = True
+    ack_stale = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-b",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=False,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="f-tab",
+            all_claude_tab_labels=["f-tab"],
+        )
+    )
+    assert ack_stale["paused_non_vscode"] is True
+    assert engine.paused_non_vscode is True
+    assert engine.sessions["s-cw"].state == SessionState.PARKED
+
+    # Genuine return to VS Code Window A (window_focused=True) unpauses and resumes cleanly
+    audio.block_record = False
+    ack_return = engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-a",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="cw-tab",
+            all_claude_tab_labels=["cw-tab"],
+        )
+    )
+    assert ack_return["paused_non_vscode"] is False
+    resp = await asyncio.wait_for(task, timeout=2.0)
+    assert resp.status == "ok"
+    assert resp.transcript == "only after returning to vscode"
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_background_register_and_first_turn_do_not_hijack_active_or_tab_label() -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    # Case 1: Fresh companion reports covered Claude tab (claude_visible=False)
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=False,
+            active_claude_tab_label="Tab Hidden",
+            visible_claude_tabs=[],
+            all_claude_tab_labels=["Tab Hidden"],
+        )
+    )
+    assert engine.paused_hidden_claude is True
+    assert engine.active_session_id is None
+
+    s_hidden = engine.register_session(RegisterSessionRequest(session_id="sess-hidden", cwd=r"C:\Personal\F"))
+    assert engine.active_session_id is None
+    assert s_hidden.tab_label == ""
+
+    # Even if paused_hidden_claude were somehow False while claude_visible=False, register must not hijack
+    engine.paused_hidden_claude = False
+    s_hidden2 = engine.register_session(RegisterSessionRequest(session_id="sess-hidden2", cwd=r"C:\Personal\F"))
+    assert engine.active_session_id is None
+    assert s_hidden2.tab_label == ""
+
+    # Case 2: Companion focused on workspace F with Tab A owned by sess-a;
+    # background sess-b registering or starting first-turn converse must NOT steal Tab A or hijack active_session_id
+    engine2 = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+    engine2.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Tab A",
+            visible_claude_tabs=["Tab A"],
+            all_claude_tab_labels=["Tab A", "Tab B"],
+        )
+    )
+    s_a = engine2.register_session(RegisterSessionRequest(session_id="sess-a", cwd=r"C:\Personal\F"))
+    assert engine2.active_session_id == "sess-a"
+    assert s_a.tab_label == "Tab A"
+
+    # Background session in same workspace registers while Tab A is still focused and owned by sess-a
+    s_b = engine2.register_session(RegisterSessionRequest(session_id="sess-b", cwd=r"C:\Personal\F"))
+    assert engine2.active_session_id == "sess-a"
+    assert s_a.tab_label == "Tab A"
+    assert s_b.tab_label == ""
+
+    # Background first-turn converse on sess-b while sess-a is active on Tab A must NOT bind Tab A to sess-b
+    req_bg = ConverseRequest.model_construct(
+        session_id="sess-b",
+        cwd=r"C:\Personal\F",
+        say="Background finished.",
+        grammar_tip="",
+        expect_reply=True,
+        language="auto",
+        coach_mode=False,
+        max_wait_sec=0.1,
+        claude_session_id=None,
+        test_audio_wav_b64=None,
+    )
+    resp_bg = await engine2.converse(req_bg)
+    assert resp_bg.status == "parked_timeout"
+    assert engine2.active_session_id == "sess-a"
+    assert engine2.sessions["sess-a"].tab_label == "Tab A"
+    assert engine2.sessions["sess-b"].tab_label == ""
+
+    # Background session from a DIFFERENT workspace also cannot hijack active_session_id when active is None
+    engine2.active_session_id = None
+    s_other = engine2.register_session(RegisterSessionRequest(session_id="sess-cw", cwd=r"C:\Personal\CodeWhisper"))
+    assert engine2.active_session_id is None
+    assert s_other.tab_label == ""
+
+    # Case 3: With 2 unbound sessions in workspace F and neither active, _match_session_for_vscode_window
+    # must NOT blindly stamp a tab_label onto one of the 2 ambiguous unbound sessions
+    engine3 = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+    engine3.register_session(RegisterSessionRequest(session_id="u1", cwd=r"C:\Personal\F"))
+    engine3.register_session(RegisterSessionRequest(session_id="u2", cwd=r"C:\Personal\F"))
+    engine3.active_session_id = None
+    engine3.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-f",
+            workspace_path=r"C:\Personal\F",
+            workspace_name="F",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            active_claude_tab_label="Ambiguous Tab",
+            visible_claude_tabs=["Ambiguous Tab"],
+            all_claude_tab_labels=["Ambiguous Tab", "Other Tab"],
+        )
+    )
+    assert engine3.sessions["u1"].tab_label == ""
+    assert engine3.sessions["u2"].tab_label == ""
+
+    await engine.shutdown()
+    await engine2.shutdown()
+    await engine3.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_zero_gap_manual_mute_unmute_during_tts_skips_replay_and_preserves_interrupted_say() -> None:
+    """Quick mute+unmute completing before re-entering the parked gate must still skip TTS replay."""
+    cfg = _make_config()
+    azure = FakeSpeechProvider(transcripts=["continue without replay"])
+
+    class _ZeroGapMuteAudio(FakeAudioManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.engine_ref: VoiceHubEngine | None = None
+
+        def play_wav_with_barge_in(
+            self,
+            wav_bytes: bytes,
+            stop_event: threading.Event,
+            cfg: AudioSettings,
+        ) -> tuple[bool, bytes | None]:
+            _ = wav_bytes, cfg
+            self.play_calls += 1
+            self.play_started.set()
+            assert self.engine_ref is not None
+            # Simulate manual mute interrupting TTS, followed IMMEDIATELY by unmute before
+            # converse() reaches the top of the while loop (so pause_started stays None).
+            self.engine_ref.toggle_mute(True)
+            assert stop_event.is_set()
+            self.engine_ref.toggle_mute(False)
+            self.play_interrupted += 1
+            return False, None
+
+    audio = _ZeroGapMuteAudio()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    audio.engine_ref = engine
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    resp = await asyncio.wait_for(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Quickly muted speech.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        ),
+        timeout=2.0,
+    )
+    assert resp.status == "ok"
+    assert resp.transcript == "continue without replay"
+    assert len(azure.synthesized) == 1  # Must NOT replay pending_say!
+    assert engine.sessions["s-cw"].interrupted_say == "Quickly muted speech."
+    assert audio.play_calls == 1
+    assert audio.record_calls == 1
     await engine.shutdown()

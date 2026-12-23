@@ -83,9 +83,18 @@ codewhisper install-claude
 
 This safely merges:
 - `~/.claude.json` -> `mcpServers.codewhisper` (`codewhisper-mcp` stdio bridge)
-- `~/.claude/settings.json` -> `MCP_TOOL_TIMEOUT=180000`, `mcp__codewhisper__*` permissions, and `Stop` / `Notification` hooks (`codewhisper-hook stop` / `codewhisper-hook notify`)
+- `~/.claude/settings.json` -> `MCP_TOOL_TIMEOUT=300000` (300s ceiling for the unified 180s pause lease), `mcp__codewhisper__*` permissions, and `Stop` / `Notification` hooks (`codewhisper-hook stop` / `codewhisper-hook notify`)
 
-### 4. Verify your environment
+### 4. Install the VS Code Companion Extension (offline `.vsix`)
+
+Build and install the zero-dependency companion extension (`vscode-extension/` — no npm or `vsce` needed):
+
+```bash
+python vscode-extension/scripts/package_vsix.py
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.0.vsix --force
+```
+
+### 5. Verify your environment
 
 ```bash
 codewhisper doctor
@@ -129,9 +138,26 @@ When you click from Window A to Window B, the Focus Watcher transitions Window A
 
 Additional multi-window safeguards:
 - Parses dirty (`● `), multi-root (` (Workspace)`), Remote (` [SSH: ...]`, ` [WSL: ...]`), Insiders, and `[Administrator]` VS Code window titles.
-- Disambiguates multiple tabs sharing the same folder via `Folder#1` / `Folder#2` labels, per-bridge `session_id`, and overlay Pin control.
-- Switching focus to a non-VS-Code window (e.g., Teams call or browser) auto-pauses listening while exempting CodeWhisper's own floating overlay window.
-- Parked `voice_converse` calls respect bounded leases (`max_wait_sec`, default 45s) and return non-error `{"status": "parked_timeout"}` before Claude Code's MCP timeout fires.
+- Disambiguates multiple tabs sharing the same folder via `Folder#1` / `Folder#2` labels, per-bridge `session_id`, and companion/overlay Pin control.
+- **Unified 3-minute pause-on-interrupt (`hub.default_park_lease_sec: 180.0`):** Switching tabs/windows, losing VS Code focus, covering the Claude panel, or toggling manual pause (`🎙` / `Ctrl+Alt+V`) all park cleanly for up to 180 seconds (backed by `MCP_TOOL_TIMEOUT=300000`) and resume automatically when you return. Once the lease expires, `voice_converse` returns a non-error `{"status": "parked_timeout"}` (or `{"status": "muted"}` when manually paused) cleanly before Claude Code's MCP timeout fires.
+
+### Headphone Full-Duplex Voice Barge-In / 耳机全双工语音打断
+
+- Enabled by default (`audio.barge_in_enabled: true`) in `~/.codewhisper/config.json` with `barge_in_energy_threshold: 0.025`, `barge_in_consecutive_chunks: 3`, and `barge_in_grace_ms: 250`.
+- While TTS is playing with `expect_reply=True`, speaking into your microphone interrupts playback immediately and preserves the leading speech audio into STT capture so your interruption is transcribed intact.
+- **Using open speakers instead of headphones?** Set `"barge_in_enabled": false` under `audio` in `~/.codewhisper/config.json` to avoid speaker-to-mic acoustic echo self-triggering.
+
+### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`) / 极简 VS Code 伴侣插件
+
+- **Single `🎙` toggle button:** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars, plus keyboard shortcut `Ctrl+Alt+V` (`Cmd+Alt+V` on macOS), switching dynamically across idle, active, and paused states.
+- **Active-only Status Bar:** Shows a single right-hand Status Bar indicator only while voice mode is active or paused in the current workspace; stays completely hidden when idle or when the Hub is offline.
+- **Split-screen visibility & multi-tab Follow-Focus:** Reports exact VS Code window focus, visible Claude panels, and active Claude tab labels to `POST /control/vscode-focus`. Side-by-side layouts (`left code + right Claude`) keep listening seamlessly, while switching to another tab that covers Claude pauses immediately (and suppresses the legacy floating tkinter overlay while connected).
+- **Offline packaging & install:** Zero npm/`vsce` dependencies — package and install via:
+
+```bash
+python vscode-extension/scripts/package_vsix.py
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.0.vsix --force
+```
 
 ---
 

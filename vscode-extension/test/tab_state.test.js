@@ -1,0 +1,774 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+
+const {
+  buildVSCodeFocusPayload,
+  computeClaudeTabSnapshot,
+  computeToggleAction,
+  findWorkspaceSession,
+  isClaudePanelTab,
+  pickWorkspaceSessionState,
+  sessionMatchesWorkspace,
+} = require("../lib/tab_state");
+const { HubClient } = require("../lib/hub_client");
+
+function makeWebviewTab(label, viewType = "mainThreadWebview-claudeVSCodePanel") {
+  return {
+    label,
+    input: { viewType },
+  };
+}
+
+function makeCodeTab(label) {
+  return {
+    label,
+    input: { uri: `file:///C:/Projects/CodeWhisper/${label}` },
+  };
+}
+
+test("isClaudePanelTab detects mainThreadWebview-claudeVSCodePanel and rejects non-Claude tabs", () => {
+  assert.equal(isClaudePanelTab(makeWebviewTab("claude-voice")), true);
+  assert.equal(isClaudePanelTab(makeWebviewTab("direct", "claudeVSCodePanel")), true);
+  assert.equal(isClaudePanelTab(makeWebviewTab("plan", "mainThreadWebview-claudePlanPreview")), false);
+  assert.equal(isClaudePanelTab(makeCodeTab("server.py")), false);
+  assert.equal(isClaudePanelTab({ label: "empty" }), false);
+  assert.equal(isClaudePanelTab(null), false);
+  assert.equal(isClaudePanelTab(undefined), false);
+});
+
+test("split-screen left code + right Claude keeps claude_visible true and preserves activeClaudeTabLabel", () => {
+  const codeTab = makeCodeTab("extension.js");
+  const claudeTab = makeWebviewTab("claude-voice");
+  const leftGroup = { activeTab: codeTab, tabs: [codeTab] };
+  const rightGroup = { activeTab: claudeTab, tabs: [claudeTab] };
+
+  const snapshot = computeClaudeTabSnapshot(
+    { activeTabGroup: leftGroup, all: [leftGroup, rightGroup] },
+    true,
+    "claude-voice"
+  );
+
+  assert.equal(snapshot.window_focused, true);
+  assert.equal(snapshot.has_claude_tabs, true);
+  assert.equal(snapshot.claude_visible, true);
+  assert.equal(snapshot.active_claude_tab_label, "claude-voice");
+  assert.deepEqual(snapshot.visible_claude_tabs, ["claude-voice"]);
+  assert.deepEqual(snapshot.all_claude_tab_labels, ["claude-voice"]);
+});
+
+test("split-screen with two visible Claude tabs preserves lastActiveClaudeTabLabel when focus moves to code", () => {
+  const codeTab = makeCodeTab("state_machine.py");
+  const claudeA = makeWebviewTab("voice-hub");
+  const claudeB = makeWebviewTab("docs-review");
+  const leftGroup = { activeTab: codeTab, tabs: [codeTab] };
+  const midGroup = { activeTab: claudeA, tabs: [claudeA] };
+  const rightGroup = { activeTab: claudeB, tabs: [claudeB] };
+
+  const snapshot = computeClaudeTabSnapshot(
+    { activeTabGroup: leftGroup, all: [leftGroup, midGroup, rightGroup] },
+    true,
+    "docs-review"
+  );
+
+  assert.equal(snapshot.claude_visible, true);
+  assert.equal(snapshot.active_claude_tab_label, "docs-review");
+  assert.deepEqual(snapshot.visible_claude_tabs, ["voice-hub", "docs-review"]);
+  assert.deepEqual(snapshot.all_claude_tab_labels, ["voice-hub", "docs-review"]);
+});
+
+test("covered Claude tab in same editor group reports has_claude_tabs true and claude_visible false", () => {
+  const codeTab = makeCodeTab("audio_io.py");
+  const claudeTab = makeWebviewTab("claude-voice");
+  const singleGroup = { activeTab: codeTab, tabs: [claudeTab, codeTab] };
+
+  const snapshot = computeClaudeTabSnapshot(
+    { activeTabGroup: singleGroup, all: [singleGroup] },
+    true,
+    "claude-voice"
+  );
+
+  assert.equal(snapshot.has_claude_tabs, true);
+  assert.equal(snapshot.claude_visible, false);
+  assert.equal(snapshot.active_claude_tab_label, "");
+  assert.deepEqual(snapshot.visible_claude_tabs, []);
+  assert.deepEqual(snapshot.all_claude_tab_labels, ["claude-voice"]);
+  // Remember prior tab label while it still exists so uncovering restores smoothly.
+  assert.equal(snapshot.nextLastActiveClaudeTabLabel, "claude-voice");
+});
+
+test("switching between two Claude tabs updates active_claude_tab_label and all_claude_tab_labels", () => {
+  const claudeA = makeWebviewTab("claude-voice");
+  const claudeB = makeWebviewTab("refactor-audio");
+
+  const groupOnA = { activeTab: claudeA, tabs: [claudeA, claudeB] };
+  const snapA = computeClaudeTabSnapshot({ activeTabGroup: groupOnA, all: [groupOnA] }, true, "");
+  assert.equal(snapA.active_claude_tab_label, "claude-voice");
+  assert.deepEqual(snapA.visible_claude_tabs, ["claude-voice"]);
+  assert.deepEqual(snapA.all_claude_tab_labels, ["claude-voice", "refactor-audio"]);
+
+  const groupOnB = { activeTab: claudeB, tabs: [claudeA, claudeB] };
+  const snapB = computeClaudeTabSnapshot(
+    { activeTabGroup: groupOnB, all: [groupOnB] },
+    true,
+    snapA.nextLastActiveClaudeTabLabel
+  );
+  assert.equal(snapB.active_claude_tab_label, "refactor-audio");
+  assert.deepEqual(snapB.visible_claude_tabs, ["refactor-audio"]);
+  assert.deepEqual(snapB.all_claude_tab_labels, ["claude-voice", "refactor-audio"]);
+});
+
+test("sidebar-only mode reports has_claude_tabs false and claude_visible false", () => {
+  const codeTab = makeCodeTab("README.md");
+  const group = { activeTab: codeTab, tabs: [codeTab] };
+
+  const snapshot = computeClaudeTabSnapshot({ activeTabGroup: group, all: [group] }, true, "");
+  assert.equal(snapshot.has_claude_tabs, false);
+  assert.equal(snapshot.claude_visible, false);
+  assert.equal(snapshot.active_claude_tab_label, "");
+  assert.deepEqual(snapshot.visible_claude_tabs, []);
+  assert.deepEqual(snapshot.all_claude_tab_labels, []);
+
+  const payload = buildVSCodeFocusPayload({
+    windowId: "win-123",
+    workspacePath: "C:\\Projects\\CodeWhisper",
+    workspaceName: "CodeWhisper",
+    snapshot,
+    overlaySuppressed: true,
+  });
+  assert.deepEqual(payload, {
+    window_id: "win-123",
+    workspace_path: "C:\\Projects\\CodeWhisper",
+    workspace_name: "CodeWhisper",
+    window_focused: true,
+    has_claude_tabs: false,
+    claude_visible: false,
+    active_claude_tab_label: "",
+    visible_claude_tabs: [],
+    all_claude_tab_labels: [],
+    overlay_suppressed: true,
+  });
+});
+
+test("computeToggleAction handles all workspace & hub states accurately", () => {
+  const ws = { workspacePath: "C:\\Projects\\CodeWhisper", workspaceName: "CodeWhisper" };
+  const otherSession = {
+    session_id: "sess-other",
+    cwd: "C:\\Projects\\OtherRepo",
+    workspace_name: "OtherRepo",
+    tab_label: "other-tab",
+    state: "listening",
+    enrolled_voice: true,
+  };
+
+  // Hub offline
+  assert.deepEqual(computeToggleAction(null, ws, "claude-voice"), { action: "start_voice" });
+
+  // No session in this workspace (only other workspace active)
+  assert.deepEqual(
+    computeToggleAction(
+      { muted: false, active_session_id: "sess-other", sessions: [otherSession] },
+      ws,
+      "claude-voice"
+    ),
+    { action: "start_voice" }
+  );
+
+  // Speaking in this workspace -> mute
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: false,
+        active_session_id: "sess-cw",
+        sessions: [
+          {
+            session_id: "sess-cw",
+            cwd: "C:/Projects/CodeWhisper/",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state: "speaking",
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    ),
+    { action: "mute" }
+  );
+
+  // Listening in this workspace -> mute
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: false,
+        active_session_id: "sess-cw",
+        sessions: [
+          {
+            session_id: "sess-cw",
+            cwd: "c:\\projects\\codewhisper",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state: "listening",
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    ),
+    { action: "mute" }
+  );
+
+  // Busy in this workspace -> mute (so Claude parks silently on reply)
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: false,
+        active_session_id: "sess-cw",
+        sessions: [
+          {
+            session_id: "sess-cw",
+            cwd: "C:\\Projects\\CodeWhisper",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state: "busy",
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    ),
+    { action: "mute" }
+  );
+
+  // Parked in this workspace while another workspace is active -> focus here
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: false,
+        active_session_id: "sess-other",
+        sessions: [
+          otherSession,
+          {
+            session_id: "sess-cw",
+            cwd: "C:\\Projects\\CodeWhisper",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state: "parked",
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    ),
+    { action: "focus", target: "sess-cw" }
+  );
+
+  // Hub muted while this workspace has parked session (and another session was active) -> unmute + focusTarget
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: true,
+        active_session_id: "sess-other",
+        sessions: [
+          { ...otherSession, state: "parked" },
+          {
+            session_id: "sess-cw",
+            cwd: "C:\\Projects\\CodeWhisper",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state: "parked",
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    ),
+    { action: "unmute", focusTarget: "sess-cw" }
+  );
+
+  // Hub muted while this workspace is already active -> plain unmute
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: true,
+        active_session_id: "sess-cw",
+        sessions: [
+          {
+            session_id: "sess-cw",
+            cwd: "C:\\Projects\\CodeWhisper",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state: "parked",
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    ),
+    { action: "unmute" }
+  );
+
+  // Hub muted while only another workspace has a parked session -> do NOT unmute another workspace; start_voice here
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: true,
+        active_session_id: "sess-other",
+        sessions: [{ ...otherSession, state: "parked" }],
+      },
+      ws,
+      ""
+    ),
+    { action: "start_voice" }
+  );
+
+  // Empty window (no workspace folder) while another workspace is muted -> start_voice, NOT unmute
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: true,
+        active_session_id: "sess-other",
+        sessions: [{ ...otherSession, state: "parked" }],
+      },
+      { workspacePath: "", workspaceName: "", workspacePaths: [], workspaceNames: [] },
+      ""
+    ),
+    { action: "start_voice" }
+  );
+
+  // Idle session in this workspace -> start_voice
+  assert.deepEqual(
+    computeToggleAction(
+      {
+        muted: false,
+        active_session_id: null,
+        sessions: [
+          {
+            session_id: "sess-cw",
+            cwd: "C:\\Projects\\CodeWhisper",
+            workspace_name: "CodeWhisper",
+            tab_label: "claude-voice",
+            state: "idle",
+            enrolled_voice: true,
+          },
+        ],
+      },
+      ws,
+      "claude-voice"
+    ),
+    { action: "start_voice" }
+  );
+});
+
+test("pickWorkspaceSessionState derives context keys and active-only status bar", () => {
+  const ws = { workspacePath: "C:\\Projects\\CodeWhisper", workspaceName: "CodeWhisper" };
+
+  // Hub offline -> hidden
+  const offline = pickWorkspaceSessionState(null, ws, "claude-voice");
+  assert.equal(offline.showStatusBar, false);
+  assert.equal(offline.voiceActive, false);
+  assert.equal(offline.voicePaused, false);
+
+  // Only other workspace active -> non-voice window stays spotless
+  const otherOnly = pickWorkspaceSessionState(
+    {
+      muted: false,
+      paused: false,
+      active_session_id: "sess-other",
+      sessions: [
+        {
+          session_id: "sess-other",
+          cwd: "C:\\Projects\\OtherRepo",
+          workspace_name: "OtherRepo",
+          state: "listening",
+          enrolled_voice: true,
+        },
+      ],
+    },
+    ws,
+    ""
+  );
+  assert.equal(otherOnly.showStatusBar, false);
+  assert.equal(otherOnly.voiceActive, false);
+  assert.equal(otherOnly.voicePaused, false);
+
+  // Listening
+  const listening = pickWorkspaceSessionState(
+    {
+      muted: false,
+      paused: false,
+      active_session_id: "sess-cw",
+      sessions: [
+        {
+          session_id: "sess-cw",
+          cwd: "C:\\Projects\\CodeWhisper",
+          workspace_name: "CodeWhisper",
+          tab_label: "claude-voice",
+          state: "listening",
+          enrolled_voice: true,
+        },
+      ],
+    },
+    ws,
+    "claude-voice"
+  );
+  assert.equal(listening.voiceActive, true);
+  assert.equal(listening.voicePaused, false);
+  assert.equal(listening.showStatusBar, true);
+  assert.equal(listening.statusBarText, "$(mic) Listening");
+
+  // Speaking
+  const speaking = pickWorkspaceSessionState(
+    {
+      muted: false,
+      paused: false,
+      active_session_id: "sess-cw",
+      sessions: [
+        {
+          session_id: "sess-cw",
+          cwd: "C:\\Projects\\CodeWhisper",
+          workspace_name: "CodeWhisper",
+          tab_label: "claude-voice",
+          state: "speaking",
+          enrolled_voice: true,
+        },
+      ],
+    },
+    ws,
+    "claude-voice"
+  );
+  assert.equal(speaking.voiceActive, true);
+  assert.equal(speaking.voicePaused, false);
+  assert.equal(speaking.showStatusBar, true);
+  assert.equal(speaking.statusBarText, "$(unmute) Speaking");
+
+  // Busy (not paused)
+  const busy = pickWorkspaceSessionState(
+    {
+      muted: false,
+      paused: false,
+      active_session_id: "sess-cw",
+      sessions: [
+        {
+          session_id: "sess-cw",
+          cwd: "C:\\Projects\\CodeWhisper",
+          workspace_name: "CodeWhisper",
+          tab_label: "claude-voice",
+          state: "busy",
+          enrolled_voice: true,
+        },
+      ],
+    },
+    ws,
+    "claude-voice"
+  );
+  assert.equal(busy.voiceActive, true);
+  assert.equal(busy.voicePaused, false);
+  assert.equal(busy.showStatusBar, true);
+  assert.equal(busy.statusBarText, "$(sync~spin) Voice Busy");
+
+  // Parked / muted
+  const paused = pickWorkspaceSessionState(
+    {
+      muted: true,
+      paused: true,
+      active_session_id: "sess-cw",
+      sessions: [
+        {
+          session_id: "sess-cw",
+          cwd: "C:\\Projects\\CodeWhisper",
+          workspace_name: "CodeWhisper",
+          tab_label: "claude-voice",
+          state: "parked",
+          enrolled_voice: true,
+        },
+      ],
+    },
+    ws,
+    "claude-voice"
+  );
+  assert.equal(paused.voiceActive, false);
+  assert.equal(paused.voicePaused, true);
+  assert.equal(paused.showStatusBar, true);
+  assert.equal(paused.statusBarText, "$(debug-pause) Voice Paused");
+
+  // Idle session -> hidden
+  const idle = pickWorkspaceSessionState(
+    {
+      muted: false,
+      paused: false,
+      active_session_id: null,
+      sessions: [
+        {
+          session_id: "sess-cw",
+          cwd: "C:\\Projects\\CodeWhisper",
+          workspace_name: "CodeWhisper",
+          tab_label: "claude-voice",
+          state: "idle",
+          enrolled_voice: true,
+        },
+      ],
+    },
+    ws,
+    "claude-voice"
+  );
+  assert.equal(idle.showStatusBar, false);
+  assert.equal(idle.voiceActive, false);
+  assert.equal(idle.voicePaused, false);
+});
+
+test("HubClient enforces strict Host, omits Origin, and auto-reloads rotated token on 401", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codewhisper-ext-test-"));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  let expectedToken = "token-v1";
+  const seenRequests = [];
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      seenRequests.push({
+        method: req.method,
+        url: req.url,
+        host: req.headers.host,
+        origin: req.headers.origin,
+        authorization: req.headers.authorization,
+        body: bodyStr ? JSON.parse(bodyStr) : null,
+      });
+
+      if (req.headers.origin !== undefined) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "Origin header is not permitted" }));
+        return;
+      }
+
+      if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "Invalid or missing bearer token" }));
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/status") {
+        res.end(JSON.stringify({ ok: true, muted: false, sessions: [] }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, companion_connected: true }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const port = server.address().port;
+  fs.writeFileSync(path.join(tmpDir, "hub.json"), JSON.stringify({ port }), "utf8");
+  fs.writeFileSync(path.join(tmpDir, "hub.token"), "token-v1\n", "utf8");
+
+  const client = new HubClient({ dataDir: tmpDir, timeoutMs: 1000 });
+
+  // 1. Normal authenticated request
+  const firstRes = await client.getStatus();
+  assert.equal(firstRes.ok, true);
+  assert.equal(firstRes.statusCode, 200);
+  assert.equal(seenRequests[0].host, `127.0.0.1:${port}`);
+  assert.equal(seenRequests[0].origin, undefined);
+  assert.equal(seenRequests[0].authorization, "Bearer token-v1");
+
+  // 2. Simulate Hub restart rotating hub.token -> first attempt gets 401, client reloads and retries once!
+  expectedToken = "token-v2";
+  fs.writeFileSync(path.join(tmpDir, "hub.token"), "token-v2\n", "utf8");
+
+  const focusRes = await client.postVSCodeFocus({
+    window_id: "win-1",
+    workspace_path: "C:\\Projects\\CodeWhisper",
+    workspace_name: "CodeWhisper",
+    window_focused: true,
+    has_claude_tabs: true,
+    claude_visible: true,
+    active_claude_tab_label: "claude-voice",
+    visible_claude_tabs: ["claude-voice"],
+    all_claude_tab_labels: ["claude-voice"],
+    overlay_suppressed: true,
+  });
+
+  assert.equal(focusRes.ok, true);
+  assert.equal(focusRes.statusCode, 200);
+  assert.equal(seenRequests.length, 3);
+  assert.equal(seenRequests[1].authorization, "Bearer token-v1");
+  assert.equal(seenRequests[2].authorization, "Bearer token-v2");
+  assert.equal(seenRequests[2].origin, undefined);
+  assert.equal(seenRequests[2].body.overlay_suppressed, true);
+});
+
+test("unenrolled Claude tab in same workspace returns null session, hides UI, and starts /voice", () => {
+  const ws = { workspacePath: "C:\\Projects\\CodeWhisper", workspaceName: "CodeWhisper" };
+  const status = {
+    muted: false,
+    paused: false,
+    active_session_id: "sess-a",
+    sessions: [
+      {
+        session_id: "sess-a",
+        cwd: "C:\\Projects\\CodeWhisper",
+        workspace_name: "CodeWhisper",
+        tab_label: "Tab A",
+        state: "parked",
+        enrolled_voice: true,
+      },
+    ],
+  };
+
+  // Active tab is unenrolled "Tab B" while only "Tab A" is bound -> must NOT fall back to Tab A
+  assert.equal(findWorkspaceSession(status, ws, "Tab B"), null);
+
+  const ui = pickWorkspaceSessionState(status, ws, "Tab B");
+  assert.equal(ui.showStatusBar, false);
+  assert.equal(ui.voiceActive, false);
+  assert.equal(ui.voicePaused, false);
+  assert.equal(ui.session, null);
+
+  assert.deepEqual(computeToggleAction(status, ws, "Tab B"), { action: "start_voice" });
+
+  // If an unbound session exists alongside a bound one, active "Tab B" can fall back to the unbound session only
+  const statusWithUnbound = {
+    muted: false,
+    paused: false,
+    active_session_id: "sess-a",
+    sessions: [
+      ...status.sessions,
+      {
+        session_id: "sess-unbound",
+        cwd: "C:\\Projects\\CodeWhisper",
+        workspace_name: "CodeWhisper",
+        tab_label: "",
+        state: "listening",
+        enrolled_voice: true,
+      },
+    ],
+  };
+  const foundUnbound = findWorkspaceSession(statusWithUnbound, ws, "Tab B");
+  assert.equal(foundUnbound && foundUnbound.session_id, "sess-unbound");
+});
+
+test("multi-root workspace matches sessions in any folder via workspacePaths and workspaceNames", () => {
+  const multiRoot = {
+    workspacePath: "C:\\Projects\\FolderA",
+    workspaceName: "FolderA",
+    workspacePaths: ["C:\\Projects\\FolderA", "C:\\Projects\\FolderB"],
+    workspaceNames: ["FolderA", "FolderB"],
+  };
+  const sessionInB = {
+    session_id: "sess-b",
+    cwd: "C:\\Projects\\FolderB\\subpkg",
+    workspace_name: "FolderB",
+    tab_label: "claude-b",
+    state: "listening",
+    enrolled_voice: true,
+  };
+  const sessionElsewhere = {
+    session_id: "sess-c",
+    cwd: "C:\\Projects\\FolderC",
+    workspace_name: "FolderC",
+    tab_label: "claude-c",
+    state: "listening",
+    enrolled_voice: true,
+  };
+
+  assert.equal(sessionMatchesWorkspace(sessionInB, multiRoot), true);
+  assert.equal(sessionMatchesWorkspace(sessionElsewhere, multiRoot), false);
+
+  const status = {
+    muted: false,
+    paused: false,
+    active_session_id: "sess-b",
+    sessions: [sessionInB],
+  };
+  const matched = findWorkspaceSession(status, multiRoot, "claude-b");
+  assert.equal(matched && matched.session_id, "sess-b");
+
+  const ui = pickWorkspaceSessionState(status, multiRoot, "claude-b");
+  assert.equal(ui.voiceActive, true);
+  assert.equal(ui.showStatusBar, true);
+  assert.equal(ui.statusBarText, "$(mic) Listening");
+});
+
+test("HubClient error paths: 401 unchanged token avoids duplicate retry, HTML 200 fails as invalid_json, and 500 returns ok:false", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codewhisper-ext-err-test-"));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  let mode = "401";
+  let requestCount = 0;
+
+  const server = http.createServer((_req, res) => {
+    requestCount += 1;
+    if (mode === "401") {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ detail: "Unauthorized" }));
+      return;
+    }
+    if (mode === "html200") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html><body>Some other local service</body></html>");
+      return;
+    }
+    if (mode === "500") {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ detail: "Internal Server Error" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const port = server.address().port;
+  fs.writeFileSync(path.join(tmpDir, "hub.json"), JSON.stringify({ port }), "utf8");
+  fs.writeFileSync(path.join(tmpDir, "hub.token"), "static-wrong-token\n", "utf8");
+
+  const client = new HubClient({ dataDir: tmpDir, timeoutMs: 1000 });
+
+  // 1. 401 with unchanged token on disk -> MUST make only 1 HTTP request (no duplicate retry)
+  mode = "401";
+  requestCount = 0;
+  const res401 = await client.getStatus();
+  assert.equal(res401.ok, false);
+  assert.equal(res401.statusCode, 401);
+  assert.equal(requestCount, 1);
+
+  // 2. 200 returning HTML -> ok: false with error: "invalid_json"
+  mode = "html200";
+  requestCount = 0;
+  const resHtml = await client.getStatus();
+  assert.equal(resHtml.ok, false);
+  assert.equal(resHtml.statusCode, 200);
+  assert.equal(resHtml.data, null);
+  assert.equal(resHtml.error, "invalid_json");
+  assert.equal(requestCount, 1);
+
+  // 3. 500 JSON error -> ok: false
+  mode = "500";
+  requestCount = 0;
+  const res500 = await client.getStatus();
+  assert.equal(res500.ok, false);
+  assert.equal(res500.statusCode, 500);
+  assert.equal(requestCount, 1);
+});

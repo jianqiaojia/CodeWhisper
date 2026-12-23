@@ -40,6 +40,7 @@ from codewhisper.models import (
     SessionInfo,
     SpeakRequest,
     StopHookRequest,
+    VSCodeFocusRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -265,10 +266,16 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Session not found: {req.target}")
         return {
             "status": "focused",
+            "focused": True,
             "active_session_id": target.session_id,
             "active_label": target.label,
             "pinned_session_id": engine.pinned_session_id,
+            "session": target.model_dump(mode="json"),
         }
+
+    @app.post("/control/vscode-focus")
+    async def control_vscode_focus(req: VSCodeFocusRequest) -> dict[str, Any]:
+        return engine.on_vscode_focus(req)
 
     @app.post("/control/follow-focus")
     async def control_follow_focus(req: FollowFocusControlRequest) -> dict[str, Any]:

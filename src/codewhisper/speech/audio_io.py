@@ -6,6 +6,7 @@ import collections
 import io
 import logging
 import math
+import queue
 import struct
 import threading
 import time
@@ -294,6 +295,302 @@ class AudioDeviceManager:
                     raise
 
         return False
+
+    @staticmethod
+    def _close_stream_abort(stream: Any) -> None:
+        """Immediately abort and close a PortAudio stream without blocking."""
+        if stream is None:
+            return
+        try:
+            stream.abort()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_stream_clean(stream: Any) -> None:
+        """Cleanly stop and close a PortAudio stream."""
+        if stream is None:
+            return
+        try:
+            stream.stop()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+    def play_wav_with_barge_in(
+        self,
+        wav_bytes: bytes,
+        stop_event: threading.Event,
+        cfg: AudioSettings,
+    ) -> tuple[bool, bytes | None]:
+        """Play WAV audio while monitoring the microphone in callback mode for headphone barge-in.
+
+        Single-threaded stream ownership inside `self._io_lock` — no blocking `InputStream.read()`
+        background thread is spawned. Callback pushes raw int16 PCM bytes into a `SimpleQueue`
+        non-blockingly.
+
+        Returns:
+            `(True, None)` when playback finishes cleanly without barge-in,
+            `(False, wav_bytes)` when user voice barge-in cuts playback and captures a complete utterance,
+            `(False, None)` when preempted externally via `stop_event`.
+        """
+        if not cfg.barge_in_enabled or stop_event.is_set():
+            completed = self.play_wav_interruptible(wav_bytes, stop_event, chunk_ms=cfg.chunk_ms)
+            return completed, None
+
+        pcm_bytes, sample_rate, wav_channels = wav_to_pcm(wav_bytes)
+        if not pcm_bytes:
+            return True, None
+
+        chunk_ms = max(10, min(100, int(cfg.chunk_ms)))
+        out_chunk_frames = max(1, int(round(sample_rate * (chunk_ms / 1000.0))))
+
+        in_sample_rate = cfg.sample_rate
+        in_channels = cfg.channels
+        in_chunk_frames = max(1, int(round(in_sample_rate * (chunk_ms / 1000.0))))
+        pre_roll_chunks = max(1, int(math.ceil(cfg.pre_roll_ms / float(chunk_ms))))
+        grace_sec = max(0.0, float(cfg.barge_in_grace_ms) / 1000.0)
+        required_consecutive = max(1, int(cfg.barge_in_consecutive_chunks))
+        barge_threshold = float(cfg.barge_in_energy_threshold)
+        vad_threshold = float(cfg.vad_energy_threshold)
+
+        with self._io_lock:
+            for attempt in range(2):
+                if stop_event.is_set():
+                    return False, None
+
+                target_channels = self._resolve_output_channels(wav_channels)
+                audio_arr = self._prepare_playback_array(pcm_bytes, wav_channels, target_channels)
+                total_frames = audio_arr.shape[0]
+                if total_frames == 0:
+                    return True, None
+
+                audio_q: queue.SimpleQueue[tuple[float, bytes]] = queue.SimpleQueue()
+                pre_roll: collections.deque[bytes] = collections.deque(maxlen=pre_roll_chunks)
+                trigger_chunks: list[bytes] = []
+                consecutive_loud = 0
+
+                def _on_input(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+                    _ = frames, time_info, status
+                    try:
+                        chunk_ts = time.monotonic()
+                        chunk = np.ascontiguousarray(indata, dtype="<i2").tobytes()
+                        audio_q.put_nowait((chunk_ts, chunk))
+                    except Exception:
+                        pass
+
+                out_stream: Any = None
+                in_stream: Any = None
+                try:
+                    out_stream = sd.OutputStream(
+                        samplerate=sample_rate,
+                        channels=target_channels,
+                        dtype="int16",
+                        blocksize=out_chunk_frames,
+                        latency="low",
+                    )
+                    out_stream.start()
+                except sd.PortAudioError as exc:
+                    self._close_stream_abort(out_stream)
+                    out_stream = None
+                    if attempt == 0:
+                        logger.warning(
+                            "Barge-in output PortAudioError (%s); re-initializing and retrying once",
+                            exc,
+                        )
+                        self._reinitialize_portaudio()
+                        continue
+                    logger.error("Barge-in playback failed after PortAudio re-init: %s", exc)
+                    raise
+
+                # Open callback InputStream inside nested try/except so duplex driver quirks
+                # degrade gracefully to output-only playback without failing TTS.
+                try:
+                    in_stream = sd.InputStream(
+                        samplerate=in_sample_rate,
+                        channels=in_channels,
+                        dtype="int16",
+                        blocksize=in_chunk_frames,
+                        latency="low",
+                        callback=_on_input,
+                    )
+                    in_stream.start()
+                except Exception as exc:
+                    logger.warning(
+                        "Barge-in InputStream failed to open (%s); continuing output-only playback",
+                        exc,
+                    )
+                    self._close_stream_abort(in_stream)
+                    in_stream = None
+
+                playback_start_ts = time.monotonic()
+                barged_in = False
+                speech_start_ts = 0.0
+                last_speech_ts = 0.0
+                captured_chunks: list[bytes] = []
+
+                def _drain_pending_input() -> bool:
+                    nonlocal consecutive_loud, speech_start_ts, last_speech_ts
+                    if in_stream is None:
+                        return False
+                    while True:
+                        try:
+                            chunk_ts, raw_chunk = audio_q.get_nowait()
+                        except queue.Empty:
+                            return False
+                        if (chunk_ts - playback_start_ts) < grace_sec:
+                            pre_roll.append(raw_chunk)
+                            consecutive_loud = 0
+                            trigger_chunks.clear()
+                            continue
+
+                        arr = np.frombuffer(raw_chunk, dtype="<i2")
+                        rms = _rms_int16(arr)
+                        if rms >= barge_threshold:
+                            consecutive_loud += 1
+                            trigger_chunks.append(raw_chunk)
+                            if consecutive_loud >= required_consecutive:
+                                # Seed captured_chunks cleanly without duplicating triggering chunks.
+                                captured_chunks.extend(pre_roll)
+                                captured_chunks.extend(trigger_chunks)
+                                pre_roll.clear()
+                                trigger_chunks.clear()
+                                speech_start_ts = chunk_ts
+                                last_speech_ts = chunk_ts
+                                return True
+                        else:
+                            if trigger_chunks:
+                                for tc in trigger_chunks:
+                                    pre_roll.append(tc)
+                                trigger_chunks.clear()
+                            pre_roll.append(raw_chunk)
+                            consecutive_loud = 0
+
+                try:
+                    offset = 0
+                    while offset < total_frames:
+                        if stop_event.is_set():
+                            self._close_stream_abort(out_stream)
+                            out_stream = None
+                            self._close_stream_abort(in_stream)
+                            in_stream = None
+                            return False, None
+
+                        if _drain_pending_input():
+                            barged_in = True
+                            break
+
+                        end = min(offset + out_chunk_frames, total_frames)
+                        out_stream.write(audio_arr[offset:end])
+                        offset = end
+
+                        if stop_event.is_set():
+                            self._close_stream_abort(out_stream)
+                            out_stream = None
+                            self._close_stream_abort(in_stream)
+                            in_stream = None
+                            return False, None
+
+                        if _drain_pending_input():
+                            barged_in = True
+                            break
+
+                    if not barged_in:
+                        if stop_event.is_set():
+                            self._close_stream_abort(out_stream)
+                            out_stream = None
+                            self._close_stream_abort(in_stream)
+                            in_stream = None
+                            return False, None
+                        # Playback finished normally without barge-in: abort input immediately
+                        # without waiting for slow MME input startup frames.
+                        self._close_stream_clean(out_stream)
+                        out_stream = None
+                        self._close_stream_abort(in_stream)
+                        in_stream = None
+                        return True, None
+
+                    # Barge-in triggered: immediately cut TTS speaker playback (<50ms).
+                    self._close_stream_abort(out_stream)
+                    out_stream = None
+
+                    # Continue capturing the interrupting utterance from the already-open callback queue.
+                    while True:
+                        if stop_event.is_set():
+                            captured_chunks.clear()
+                            self._close_stream_abort(in_stream)
+                            in_stream = None
+                            return False, None
+
+                        try:
+                            chunk_ts, raw_chunk = audio_q.get(timeout=0.03)
+                        except queue.Empty:
+                            now = time.monotonic()
+                            if (now - last_speech_ts) >= cfg.silence_timeout_sec:
+                                break
+                            if (now - speech_start_ts) >= cfg.max_utterance_sec:
+                                break
+                            continue
+
+                        if stop_event.is_set():
+                            captured_chunks.clear()
+                            self._close_stream_abort(in_stream)
+                            in_stream = None
+                            return False, None
+
+                        now = max(chunk_ts, time.monotonic())
+                        captured_chunks.append(raw_chunk)
+                        arr = np.frombuffer(raw_chunk, dtype="<i2")
+                        if _rms_int16(arr) >= vad_threshold:
+                            last_speech_ts = max(last_speech_ts, chunk_ts)
+
+                        if (now - last_speech_ts) >= cfg.silence_timeout_sec:
+                            break
+                        if (now - speech_start_ts) >= cfg.max_utterance_sec:
+                            break
+
+                    self._close_stream_abort(in_stream)
+                    in_stream = None
+
+                    if stop_event.is_set() or not captured_chunks:
+                        return False, None
+
+                    pcm = b"".join(captured_chunks)
+                    if in_sample_rate != 16000 or in_channels != 1:
+                        pcm = resample_pcm_16k_mono(pcm, sample_rate=in_sample_rate, channels=in_channels)
+                        wav_out = pcm_to_wav(pcm, sample_rate=16000, channels=1)
+                    else:
+                        wav_out = pcm_to_wav(pcm, sample_rate=in_sample_rate, channels=in_channels)
+                    return False, wav_out
+
+                except sd.PortAudioError as exc:
+                    self._close_stream_abort(in_stream)
+                    in_stream = None
+                    self._close_stream_abort(out_stream)
+                    out_stream = None
+                    if attempt == 0:
+                        logger.warning(
+                            "Barge-in playback PortAudioError (%s); re-initializing and retrying once",
+                            exc,
+                        )
+                        self._reinitialize_portaudio()
+                        continue
+                    logger.error("Barge-in playback failed after PortAudio re-init: %s", exc)
+                    raise
+                finally:
+                    if out_stream is not None:
+                        self._close_stream_abort(out_stream)
+                    if in_stream is not None:
+                        self._close_stream_abort(in_stream)
+
+        return False, None
 
     def record_utterance(
         self,

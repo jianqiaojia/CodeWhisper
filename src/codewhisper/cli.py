@@ -154,7 +154,15 @@ def _cmd_status(_args: argparse.Namespace) -> int:
 
     print(f"CodeWhisper Voice Hub v{data.get('version', '?')} - RUNNING")
     print(f"  Endpoint        : {base_url} (pid={data.get('pid')})")
-    print(f"  Follow-Focus    : {data.get('follow_focus')} | Paused (non-VSCode): {data.get('paused_non_vscode')}")
+    print(
+        f"  Follow-Focus    : {data.get('follow_focus')} | "
+        f"Paused (non-VSCode): {data.get('paused_non_vscode')} | "
+        f"Paused (hidden Claude): {data.get('paused_hidden_claude', False)}"
+    )
+    print(
+        f"  Companion       : connected={data.get('companion_connected', False)} | "
+        f"overlay_suppressed={data.get('overlay_suppressed', False)}"
+    )
     print(f"  Muted           : {data.get('muted')} | Queue depth: {data.get('queue_depth', 0)}")
     print(f"  Azure Speech F0 : ready={data.get('azure_ready')} (region={data.get('azure_region') or 'n/a'})")
     print(f"  Foreground      : {data.get('foreground_title') or '(unknown)'}")
@@ -166,9 +174,10 @@ def _cmd_status(_args: argparse.Namespace) -> int:
         print("    (no VS Code windows registered yet)")
     for s in sessions:
         marker = "*" if s.get("session_id") == data.get("active_session_id") else " "
+        tab_suffix = f" tab={s.get('tab_label')!r}" if s.get("tab_label") else ""
         print(
             f"   {marker} [{s.get('label')}] id={s.get('session_id')} state={s.get('state')} "
-            f"provider={s.get('provider')} voice={s.get('voice_name')} cwd={s.get('cwd')}"
+            f"provider={s.get('provider')} voice={s.get('voice_name')}{tab_suffix} cwd={s.get('cwd')}"
         )
     return 0
 
@@ -517,7 +526,15 @@ def _cmd_install_claude(args: argparse.Namespace) -> int:
     if not isinstance(env_map, dict):
         env_map = {}
         settings["env"] = env_map
-    env_map.setdefault("MCP_TOOL_TIMEOUT", "180000")
+    raw_timeout = env_map.get("MCP_TOOL_TIMEOUT")
+    current_timeout_ms: int | None = None
+    if raw_timeout is not None:
+        try:
+            current_timeout_ms = int(str(raw_timeout).strip())
+        except (TypeError, ValueError):
+            current_timeout_ms = None
+    if current_timeout_ms is None or current_timeout_ms < 300000:
+        env_map["MCP_TOOL_TIMEOUT"] = "300000"
 
     perms = settings.get("permissions")
     if not isinstance(perms, dict):

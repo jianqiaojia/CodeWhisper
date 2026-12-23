@@ -1,0 +1,420 @@
+"use strict";
+
+/**
+ * CodeWhisper Voice — minimal VS Code companion extension.
+ *
+ * UI footprint:
+ * - Single dynamic mic/pause icon on Claude Code editor panel (`editor/title`)
+ *   and sidebar (`view/title`) title bars, plus `Ctrl+Alt+V`.
+ * - Single active-only right Status Bar item (hidden whenever idle or Hub is offline).
+ *
+ * Focus & Follow-Focus:
+ * - Reports exact VS Code window focus, split-screen Claude visibility, and active
+ *   Claude tab label to the local CodeWhisper Hub via `POST /control/vscode-focus`.
+ */
+
+const crypto = require("crypto");
+const path = require("path");
+const vscode = require("vscode");
+
+const { HubClient } = require("./lib/hub_client");
+const {
+  buildVSCodeFocusPayload,
+  computeClaudeTabSnapshot,
+  computeToggleAction,
+  pickWorkspaceSessionState,
+} = require("./lib/tab_state");
+
+const POLL_ONLINE_MS = 1500;
+const POLL_OFFLINE_MS = 5000;
+const FOCUS_DEBOUNCE_MS = 40;
+
+let activeController = null;
+
+function getWorkspaceInfo() {
+  const folders = vscode.workspace.workspaceFolders;
+  if (Array.isArray(folders) && folders.length > 0) {
+    const workspacePaths = [];
+    const workspaceNames = [];
+    for (const folder of folders) {
+      if (!folder || !folder.uri) {
+        continue;
+      }
+      const fp = folder.uri.fsPath || "";
+      const fn = folder.name || (fp ? path.basename(fp) : "");
+      if (fp) {
+        workspacePaths.push(fp);
+      }
+      if (fn) {
+        workspaceNames.push(fn);
+      }
+    }
+
+    let primary = folders[0];
+    const activeEditor = vscode.window.activeTextEditor;
+    if (
+      activeEditor &&
+      activeEditor.document &&
+      activeEditor.document.uri &&
+      typeof vscode.workspace.getWorkspaceFolder === "function"
+    ) {
+      const editorFolder = vscode.workspace.getWorkspaceFolder(activeEditor.document.uri);
+      if (editorFolder && editorFolder.uri) {
+        primary = editorFolder;
+      }
+    }
+
+    const fsPath = primary && primary.uri ? primary.uri.fsPath || "" : "";
+    const name = (primary && primary.name) || (fsPath ? path.basename(fsPath) : "");
+    return {
+      workspacePath: fsPath,
+      workspaceName: name,
+      workspacePaths,
+      workspaceNames,
+    };
+  }
+  const fallbackName = typeof vscode.workspace.name === "string" ? vscode.workspace.name : "";
+  return {
+    workspacePath: "",
+    workspaceName: fallbackName,
+    workspacePaths: [],
+    workspaceNames: fallbackName ? [fallbackName] : [],
+  };
+}
+
+class CompanionController {
+  constructor() {
+    this.windowId = crypto.randomUUID();
+    this.client = new HubClient();
+    this.lastActiveClaudeTabLabel = "";
+    this.lastHubStatus = null;
+    this.hubReachable = false;
+    this.disposed = false;
+
+    this.pollTimer = null;
+    this.debounceTimer = null;
+    this.pollInFlight = false;
+    this.focusPushPromise = null;
+    this.focusPushPending = false;
+
+    this.lastVoiceActive = null;
+    this.lastVoicePaused = null;
+
+    this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    this.statusBar.command = "codewhisper.toggleVoice";
+    this.statusBar.hide();
+
+    this.disposables = [this.statusBar];
+  }
+
+  start(context) {
+    this._setVoiceContexts(false, false);
+
+    this.disposables.push(
+      vscode.commands.registerCommand("codewhisper.toggleVoice", () => this.handleToggleVoice()),
+      vscode.commands.registerCommand("codewhisper.pauseVoice", () => this.handleToggleVoice()),
+      vscode.commands.registerCommand("codewhisper.resumeVoice", () => this.handleToggleVoice()),
+      vscode.window.onDidChangeWindowState(() => this.scheduleFocusPush()),
+      vscode.window.tabGroups.onDidChangeTabs(() => this.scheduleFocusPush()),
+      vscode.window.tabGroups.onDidChangeTabGroups(() => this.scheduleFocusPush()),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => this.scheduleFocusPush())
+    );
+
+    if (context && Array.isArray(context.subscriptions)) {
+      context.subscriptions.push({ dispose: () => this.dispose() });
+    }
+
+    // Immediate initial sync, then self-rescheduling heartbeat + status poll.
+    void this._runPollCycle();
+  }
+
+  dispose() {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    for (const item of this.disposables) {
+      try {
+        item.dispose();
+      } catch (_err) {
+        // Ignore disposal errors during shutdown.
+      }
+    }
+    this.disposables = [];
+  }
+
+  _captureSnapshot() {
+    const windowFocused = Boolean(vscode.window.state && vscode.window.state.focused);
+    const snapshot = computeClaudeTabSnapshot(
+      vscode.window.tabGroups,
+      windowFocused,
+      this.lastActiveClaudeTabLabel
+    );
+    this.lastActiveClaudeTabLabel = snapshot.nextLastActiveClaudeTabLabel;
+    return snapshot;
+  }
+
+  _buildFocusPayload() {
+    const { workspacePath, workspaceName } = getWorkspaceInfo();
+    const snapshot = this._captureSnapshot();
+    return {
+      workspacePath,
+      workspaceName,
+      snapshot,
+      payload: buildVSCodeFocusPayload({
+        windowId: this.windowId,
+        workspacePath,
+        workspaceName,
+        snapshot,
+        overlaySuppressed: true,
+      }),
+    };
+  }
+
+  scheduleFocusPush() {
+    if (this.disposed) {
+      return;
+    }
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      void this.pushFocusNow();
+    }, FOCUS_DEBOUNCE_MS);
+  }
+
+  async pushFocusNow() {
+    if (this.disposed) {
+      return null;
+    }
+    if (this.focusPushPromise) {
+      this.focusPushPending = true;
+      return this.focusPushPromise;
+    }
+    const run = (async () => {
+      let res = null;
+      try {
+        do {
+          this.focusPushPending = false;
+          const { payload } = this._buildFocusPayload();
+          res = await this.client.postVSCodeFocus(payload);
+          this.hubReachable = Boolean(res && res.ok);
+          if (this.disposed) {
+            break;
+          }
+        } while (this.focusPushPending);
+      } finally {
+        this.focusPushPromise = null;
+      }
+      return res;
+    })();
+    this.focusPushPromise = run;
+    return run;
+  }
+
+  async refreshStatus() {
+    if (this.disposed) {
+      return null;
+    }
+    const res = await this.client.getStatus();
+    if (this.disposed) {
+      return null;
+    }
+    if (res && res.ok && res.data && typeof res.data === "object") {
+      this.hubReachable = true;
+      this.lastHubStatus = res.data;
+    } else {
+      this.hubReachable = false;
+      this.lastHubStatus = null;
+    }
+    this._renderUi();
+    return this.lastHubStatus;
+  }
+
+  async _runPollCycle() {
+    if (this.disposed || this.pollInFlight) {
+      return;
+    }
+    this.pollInFlight = true;
+    try {
+      const focusRes = await this.pushFocusNow();
+      if (this.disposed) {
+        return;
+      }
+      if (focusRes && focusRes.ok) {
+        this.hubReachable = true;
+        await this.refreshStatus();
+      } else {
+        this.hubReachable = false;
+        this.lastHubStatus = null;
+        this._renderUi();
+      }
+    } catch (_err) {
+      this.hubReachable = false;
+      this.lastHubStatus = null;
+      this._renderUi();
+    } finally {
+      this.pollInFlight = false;
+      if (!this.disposed) {
+        const delayMs = this.hubReachable ? POLL_ONLINE_MS : POLL_OFFLINE_MS;
+        this.pollTimer = setTimeout(() => {
+          this.pollTimer = null;
+          void this._runPollCycle();
+        }, delayMs);
+      }
+    }
+  }
+
+  _setVoiceContexts(voiceActive, voicePaused) {
+    if (this.lastVoiceActive !== voiceActive) {
+      this.lastVoiceActive = voiceActive;
+      void vscode.commands.executeCommand("setContext", "codewhisper.voiceActive", voiceActive);
+    }
+    if (this.lastVoicePaused !== voicePaused) {
+      this.lastVoicePaused = voicePaused;
+      void vscode.commands.executeCommand("setContext", "codewhisper.voicePaused", voicePaused);
+    }
+  }
+
+  _renderUi() {
+    if (this.disposed) {
+      return;
+    }
+    const workspace = getWorkspaceInfo();
+    const snapshot = this._captureSnapshot();
+    const ui = pickWorkspaceSessionState(
+      this.lastHubStatus,
+      workspace,
+      snapshot.active_claude_tab_label
+    );
+
+    this._setVoiceContexts(ui.voiceActive, ui.voicePaused);
+
+    if (ui.showStatusBar) {
+      this.statusBar.text = ui.statusBarText;
+      this.statusBar.tooltip = ui.statusBarTooltip;
+      this.statusBar.show();
+    } else {
+      this.statusBar.hide();
+    }
+  }
+
+  async handleToggleVoice() {
+    if (this.disposed) {
+      return;
+    }
+    const workspace = getWorkspaceInfo();
+    const snapshot = this._captureSnapshot();
+
+    // Fetch fresh Hub status before deciding action so click reflects current truth.
+    const status = await this.refreshStatus();
+    const decision = computeToggleAction(status, workspace, snapshot.active_claude_tab_label);
+
+    if (decision.action === "unmute") {
+      if (decision.focusTarget) {
+        await this.client.postFocus(decision.focusTarget);
+      }
+      if (snapshot.has_claude_tabs && !snapshot.claude_visible) {
+        try {
+          await vscode.commands.executeCommand("claude-vscode.focus");
+        } catch (_err) {
+          // Ignore if Claude Code focus command is unavailable.
+        }
+      }
+      await this.client.postMute(false);
+      await this.pushFocusNow();
+      await this.refreshStatus();
+      return;
+    }
+
+    if (decision.action === "mute") {
+      await this.client.postMute(true);
+      await this.refreshStatus();
+      return;
+    }
+
+    if (decision.action === "focus" && decision.target) {
+      await this.client.postFocus(decision.target);
+      if (snapshot.has_claude_tabs && !snapshot.claude_visible) {
+        try {
+          await vscode.commands.executeCommand("claude-vscode.focus");
+        } catch (_err) {
+          // Ignore if Claude Code focus command is unavailable.
+        }
+      }
+      await this.pushFocusNow();
+      await this.refreshStatus();
+      return;
+    }
+
+    await this._startVoice(snapshot);
+  }
+
+  async _startVoice(snapshot) {
+    try {
+      await vscode.env.clipboard.writeText("/voice");
+    } catch (_err) {
+      // Clipboard write is best-effort.
+    }
+
+    if (snapshot && snapshot.has_claude_tabs) {
+      try {
+        await vscode.commands.executeCommand("claude-vscode.focus");
+      } catch (_err) {
+        // Ignore if Claude Code focus command is unavailable.
+      }
+      vscode.window.setStatusBarMessage("Copied /voice — press Ctrl+V + Enter in Claude", 5000);
+      return;
+    }
+
+    // No Claude editor panel is open in this window: open one prefilled with `/voice` for 1-Enter start.
+    try {
+      await vscode.commands.executeCommand(
+        "claude-vscode.editor.open",
+        undefined,
+        "/voice",
+        undefined,
+        undefined,
+        undefined,
+        { programmatic: "honor-preferred-location" }
+      );
+      vscode.window.setStatusBarMessage("CodeWhisper: Press Enter in Claude to start /voice", 5000);
+    } catch (_err) {
+      try {
+        await vscode.commands.executeCommand("claude-vscode.editor.openLast");
+      } catch (_fallbackErr) {
+        // Ignore if Claude Code extension is not installed.
+      }
+      vscode.window.setStatusBarMessage("Copied /voice — press Ctrl+V + Enter", 5000);
+    }
+  }
+}
+
+function activate(context) {
+  if (activeController) {
+    activeController.dispose();
+  }
+  activeController = new CompanionController();
+  activeController.start(context);
+}
+
+function deactivate() {
+  if (activeController) {
+    activeController.dispose();
+    activeController = null;
+  }
+}
+
+module.exports = {
+  activate,
+  deactivate,
+};

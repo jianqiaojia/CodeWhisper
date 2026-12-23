@@ -326,3 +326,72 @@ def test_mcp_bridge_ensure_hub_running_uses_existing_healthy_hub(
         base_url, resolved_token = bridge_mod.ensure_hub_running(cfg)
         assert base_url == f"http://127.0.0.1:{hub.port}"
         assert resolved_token == token
+
+
+@pytest.mark.asyncio
+async def test_mcp_bridge_timeout_chain_defaults_and_clamping(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CODEWHISPER_DATA_DIR", str(tmp_path))
+    token = "timeout-chain-token"
+    seen_timeouts: list[float] = []
+
+    with _LocalTestHub(expected_token=token) as hub:
+        (tmp_path / "hub.json").write_text(json.dumps({"port": hub.port}), encoding="utf-8")
+        (tmp_path / "hub.token").write_text(token, encoding="utf-8")
+
+        cfg = CodeWhisperConfig()
+        cfg.hub.port = hub.port
+        client = BridgeClient(session_id="bridge-timeout", cwd=str(tmp_path), cfg=cfg)
+
+        orig_post = client._post_with_reregister
+
+        async def _wrapped_post(
+            path: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            timeout: float = 15.0,
+            register_first: bool = True,
+        ) -> dict[str, Any]:
+            if path == "/converse":
+                seen_timeouts.append(timeout)
+            return await orig_post(path, payload, timeout=timeout, register_first=register_first)
+
+        client._post_with_reregister = _wrapped_post  # type: ignore[method-assign]
+
+        # Default max_wait_sec=180.0 (from config.hub.default_park_lease_sec) -> HTTP timeout 270.0
+        await client.voice_converse(say="Default timeout check", expect_reply=False)
+        assert hub.converse_payloads[-1]["max_wait_sec"] == 180.0
+        assert seen_timeouts[-1] == 270.0
+        assert seen_timeouts[-1] < 300.0
+
+        # Upper clamp max_wait_sec=999.0 -> clamped to 210.0, HTTP timeout capped at 290.0 (< 300s MCP_TOOL_TIMEOUT)
+        await client.voice_converse(say="Clamp check", expect_reply=False, max_wait_sec=999.0)
+        assert hub.converse_payloads[-1]["max_wait_sec"] == 210.0
+        assert seen_timeouts[-1] == 290.0
+        assert seen_timeouts[-1] < 300.0
+
+        # Custom hub.default_park_lease_sec in config is honored when max_wait_sec is omitted
+        custom_cfg = CodeWhisperConfig()
+        custom_cfg.hub.port = hub.port
+        custom_cfg.hub.default_park_lease_sec = 95.0
+        custom_client = BridgeClient(session_id="bridge-custom-lease", cwd=str(tmp_path), cfg=custom_cfg)
+        custom_orig_post = custom_client._post_with_reregister
+
+        async def _custom_wrapped_post(
+            path: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            timeout: float = 15.0,
+            register_first: bool = True,
+        ) -> dict[str, Any]:
+            if path == "/converse":
+                seen_timeouts.append(timeout)
+            return await custom_orig_post(path, payload, timeout=timeout, register_first=register_first)
+
+        custom_client._post_with_reregister = _custom_wrapped_post  # type: ignore[method-assign]
+        await custom_client.voice_converse(say="Custom lease check", expect_reply=False)
+        assert hub.converse_payloads[-1]["max_wait_sec"] == 95.0
+        assert seen_timeouts[-1] == 185.0
+        assert seen_timeouts[-1] < 300.0

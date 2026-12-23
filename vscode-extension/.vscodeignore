@@ -1,0 +1,7 @@
+dist/**
+scripts/**
+test/**
+.vscode/**
+.gitignore
+*.vsix
+*.log

@@ -72,6 +72,10 @@ class AudioSettings(BaseModel):
     max_utterance_sec: float = 30.0
     pre_roll_ms: int = 300
     play_chimes: bool = True
+    barge_in_enabled: bool = True
+    barge_in_energy_threshold: float = 0.025
+    barge_in_consecutive_chunks: int = 3
+    barge_in_grace_ms: int = 250
 
 
 class SummarizerSettings(BaseModel):
@@ -98,7 +102,7 @@ class HubSettings(BaseModel):
     focus_poll_ms: int = 120
     speak_on_stop_all_sessions: bool = False
     speak_on_notification: bool = True
-    default_park_lease_sec: float = 45.0
+    default_park_lease_sec: float = 180.0
     stop_dedup_window_sec: float = 15.0
     enable_overlay: bool = True
     voice_pool: list[str] = Field(default_factory=lambda: list(DEFAULT_VOICE_POOL))

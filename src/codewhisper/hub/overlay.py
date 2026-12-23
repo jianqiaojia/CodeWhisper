@@ -65,6 +65,7 @@ class VoiceHubOverlay:
         self._stop_event = threading.Event()
         self._root: Any = None
         self._hwnd: int = 0
+        self._hidden_by_companion: bool = False
         self._pills_signature: tuple[tuple[str, str, bool, bool, str], ...] = ()
         self._snapshot_lock = threading.Lock()
         self._latest_status: HubStatusResponse | None = None
@@ -161,6 +162,35 @@ class VoiceHubOverlay:
         current = status.follow_focus if status is not None else True
         self._dispatch_to_loop(self._engine.set_follow_focus, not current)
 
+    @staticmethod
+    def _format_status_text(status: HubStatusResponse) -> str:
+        active_sess = next(
+            (s for s in status.sessions if s.session_id == status.active_session_id),
+            None,
+        )
+        if status.muted:
+            return "[Muted]"
+        if status.paused_non_vscode:
+            return "[Paused: non-VS Code]"
+        if status.paused_hidden_claude:
+            return "[Paused: Claude hidden]"
+        if active_sess is not None:
+            return f"[Active: {active_sess.label} ({active_sess.state.value})]"
+        return "[Active: none (idle)]"
+
+    def _sync_companion_visibility(self, root: Any, overlay_suppressed: bool) -> None:
+        """Toggle tkinter root visibility strictly on the Tk thread based on companion status."""
+        if overlay_suppressed and not self._hidden_by_companion:
+            root.withdraw()
+            self._hidden_by_companion = True
+        elif not overlay_suppressed and self._hidden_by_companion:
+            root.deiconify()
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            self._hidden_by_companion = False
+
     def _run_tk_thread(self) -> None:
         try:
             import tkinter as tk  # noqa: PLC0415
@@ -182,6 +212,11 @@ class VoiceHubOverlay:
             root.attributes("-alpha", 0.92)
         except Exception:
             pass
+
+        initial = self._get_latest_status()
+        if initial is not None and initial.overlay_suppressed:
+            root.withdraw()
+            self._hidden_by_companion = True
 
         bg = "#1e1e2e"
         fg = "#cdd6f4"
@@ -285,19 +320,8 @@ class VoiceHubOverlay:
             try:
                 status = self._get_latest_status()
                 if status is not None:
-                    active_sess = next(
-                        (s for s in status.sessions if s.session_id == status.active_session_id),
-                        None,
-                    )
-                    if status.muted:
-                        active_text = "[Muted]"
-                    elif status.paused_non_vscode:
-                        active_text = "[Paused: non-VS Code]"
-                    elif active_sess is not None:
-                        active_text = f"[Active: {active_sess.label} ({active_sess.state.value})]"
-                    else:
-                        active_text = "[Active: none (idle)]"
-                    status_var.set(active_text)
+                    self._sync_companion_visibility(root, status.overlay_suppressed)
+                    status_var.set(self._format_status_text(status))
 
                     parked_labels = [
                         s.label
@@ -353,7 +377,7 @@ class VoiceHubOverlay:
 
             root.after(100, _refresh)
 
-        root.after(100, _refresh)
+        root.after(0, _refresh)
         try:
             root.mainloop()
         except Exception as exc:
@@ -361,5 +385,6 @@ class VoiceHubOverlay:
         finally:
             if self._focus_watcher is not None and self._hwnd:
                 self._dispatch_to_loop(self._focus_watcher.unregister_overlay_hwnd, self._hwnd)
+            self._hidden_by_companion = False
             self._root = None
             self._hwnd = 0

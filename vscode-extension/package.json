@@ -1,0 +1,96 @@
+{
+  "name": "codewhisper-voice",
+  "displayName": "CodeWhisper Voice",
+  "description": "Minimal VS Code companion for CodeWhisper V2 voice mode: one-click toggle on Claude Code panels, split-screen tab visibility, and multi-tab Follow-Focus.",
+  "version": "0.2.0",
+  "publisher": "jianqiaojia",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "voice",
+    "codewhisper",
+    "claude-code",
+    "hands-free"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codewhisper.toggleVoice",
+        "title": "CodeWhisper: Toggle Voice",
+        "icon": "$(mic)"
+      },
+      {
+        "command": "codewhisper.pauseVoice",
+        "title": "CodeWhisper: Pause Voice",
+        "icon": "$(unmute)"
+      },
+      {
+        "command": "codewhisper.resumeVoice",
+        "title": "CodeWhisper: Resume Voice",
+        "icon": "$(debug-pause)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "codewhisper.toggleVoice",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "codewhisper.toggleVoice",
+          "group": "navigation@100",
+          "when": "activeWebviewPanelId == 'claudeVSCodePanel' && !codewhisper.voiceActive && !codewhisper.voicePaused"
+        },
+        {
+          "command": "codewhisper.pauseVoice",
+          "group": "navigation@100",
+          "when": "activeWebviewPanelId == 'claudeVSCodePanel' && codewhisper.voiceActive"
+        },
+        {
+          "command": "codewhisper.resumeVoice",
+          "group": "navigation@100",
+          "when": "activeWebviewPanelId == 'claudeVSCodePanel' && codewhisper.voicePaused"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "codewhisper.toggleVoice",
+          "group": "navigation@100",
+          "when": "view =~ /^claudeVSCodeSidebar/ && !codewhisper.voiceActive && !codewhisper.voicePaused"
+        },
+        {
+          "command": "codewhisper.pauseVoice",
+          "group": "navigation@100",
+          "when": "view =~ /^claudeVSCodeSidebar/ && codewhisper.voiceActive"
+        },
+        {
+          "command": "codewhisper.resumeVoice",
+          "group": "navigation@100",
+          "when": "view =~ /^claudeVSCodeSidebar/ && codewhisper.voicePaused"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "codewhisper.pauseVoice",
+          "when": "false"
+        },
+        {
+          "command": "codewhisper.resumeVoice",
+          "when": "false"
+        }
+      ]
+    }
+  }
+}

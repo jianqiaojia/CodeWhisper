@@ -379,11 +379,17 @@ class BridgeClient:
         expect_reply: bool = True,
         language: str = "auto",
         coach_mode: bool = False,
-        max_wait_sec: float = 45.0,
+        max_wait_sec: float | None = None,
         ctx: Context | None = None,
         test_audio_wav_b64: str | None = None,
     ) -> dict[str, Any]:
-        clamped_wait = max(5.0, min(120.0, float(max_wait_sec)))
+        configured_wait = (
+            float(max_wait_sec)
+            if max_wait_sec is not None
+            else float(self._get_config().hub.default_park_lease_sec)
+        )
+        clamped_wait = max(5.0, min(210.0, configured_wait))
+        http_timeout = min(clamped_wait + 90.0, 290.0)
         req = ConverseRequest(
             session_id=self.session_id,
             cwd=self.cwd,
@@ -422,7 +428,7 @@ class BridgeClient:
             raw = await self._post_with_reregister(
                 "/converse",
                 req.model_dump(mode="json"),
-                timeout=clamped_wait + 45.0,
+                timeout=http_timeout,
                 register_first=True,
             )
         except Exception as exc:
@@ -538,7 +544,7 @@ async def voice_converse(
     expect_reply: bool = True,
     language: str = "auto",
     coach_mode: bool = False,
-    max_wait_sec: float = 45.0,
+    max_wait_sec: float | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Speak a concise response aloud and optionally listen for the user's next spoken turn.
@@ -549,7 +555,7 @@ async def voice_converse(
     - `expect_reply`: When True, listens after speaking and returns the user's speech transcript.
     - `language`: Recognition language (`auto` for zh-CN/en-US bilingual, `en-US`, or `zh-CN`).
     - `coach_mode`: Enable en-US Pronunciation Assessment scores in the response.
-    - `max_wait_sec`: Max seconds to wait for active focus/speech before returning `parked_timeout`.
+    - `max_wait_sec`: Max seconds (defaults to `hub.default_park_lease_sec`, 180s; max 210s) to stay paused while unfocused/hidden/muted before closing cleanly.
     """
     return await _bridge.voice_converse(
         say=say,

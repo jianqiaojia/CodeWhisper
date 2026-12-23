@@ -6,7 +6,7 @@
     "focus_poll_ms": 120,
     "speak_on_stop_all_sessions": false,
     "speak_on_notification": true,
-    "default_park_lease_sec": 45.0,
+    "default_park_lease_sec": 180.0,
     "stop_dedup_window_sec": 15.0,
     "enable_overlay": true,
     "voice_pool": [
@@ -42,7 +42,11 @@
     "no_speech_timeout_sec": 12.0,
     "max_utterance_sec": 30.0,
     "pre_roll_ms": 300,
-    "play_chimes": true
+    "play_chimes": true,
+    "barge_in_enabled": true,
+    "barge_in_energy_threshold": 0.025,
+    "barge_in_consecutive_chunks": 3,
+    "barge_in_grace_ms": 250
   },
   "summarizer": {
     "base_url": "http://127.0.0.1:23333/api/anthropic",

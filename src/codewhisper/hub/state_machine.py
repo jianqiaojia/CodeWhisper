@@ -35,6 +35,7 @@ from codewhisper.models import (
     SpeakRequest,
     SpeechProviderKind,
     StopHookRequest,
+    VSCodeFocusRequest,
 )
 from codewhisper.speech.audio_io import AudioDeviceManager, generate_chime_wav
 from codewhisper.speech.azure_speech import AzureSpeechProvider
@@ -132,6 +133,27 @@ class _QueuedNotice:
     voice: str | None = None
 
 
+@dataclass
+class _VSCodeWindowState:
+    window_id: str
+    workspace_path: str = ""
+    workspace_name: str = ""
+    window_focused: bool = False
+    has_claude_tabs: bool = False
+    claude_visible: bool = False
+    active_claude_tab_label: str = ""
+    visible_claude_tabs: list[str] = field(default_factory=list)
+    all_claude_tab_labels: list[str] = field(default_factory=list)
+    overlay_suppressed: bool = True
+    last_seen_ts: float = 0.0
+    seq: int = 0
+
+
+_COMPANION_TTL_SEC = 15.0
+_BLUR_DEBOUNCE_SEC = 0.15
+_REPLAY_CUTOFF_SEC = 15.0
+
+
 class VoiceHubEngine:
     """Single-Hub multi-window voice state machine, Follow-Focus arbiter, and TTS queue."""
 
@@ -163,10 +185,20 @@ class VoiceHubEngine:
         self.muted: bool = False
         self.follow_focus: bool = config.hub.follow_focus
         self.paused_non_vscode: bool = False
+        self.paused_hidden_claude: bool = False
         self.active_session_id: str | None = None
         self.pinned_session_id: str | None = None
         self.foreground_title: str = ""
         self.foreground_workspace: str = ""
+
+        # VS Code companion multi-window tracking & blur debounce
+        self._vscode_windows: dict[str, _VSCodeWindowState] = {}
+        self._focus_seq: int = 0
+        self._blur_debounce_handle: asyncio.TimerHandle | None = None
+        self._blur_debounce_seq: int = 0
+        self._companion_ttl_sec: float = _COMPANION_TTL_SEC
+        self._blur_debounce_sec: float = _BLUR_DEBOUNCE_SEC
+        self._replay_cutoff_sec: float = _REPLAY_CUTOFF_SEC
 
         # Single Hub audio lock ensures only one window owns speaker/mic at any moment.
         self._audio_lock = asyncio.Lock()
@@ -222,6 +254,7 @@ class VoiceHubEngine:
     async def shutdown(self) -> None:
         """Gracefully cancel in-flight audio, wake parked callers, and stop background tasks."""
         self._shutdown_requested = True
+        self._cancel_blur_debounce()
         self._cancel_background_audio()
         for sid in list(self._runtimes.keys()):
             rt = self._runtimes[sid]
@@ -375,13 +408,58 @@ class VoiceHubEngine:
         if existing_same_ws and not (req.label_hint and req.label_hint.strip()):
             self._rebalance_workspace_labels(workspace_name)
 
-        # If no active session exists yet and we're not paused on non-VS-Code, activate if matching or unknown foreground
-        if self.active_session_id is None and not self.paused_non_vscode:
+        # Activate and/or bind tab_label only when safe under companion or Win32 focus state.
+        focused_win = self._get_focused_companion_window()
+        if self._is_companion_fresh():
+            # With a fresh companion, never hijack active_session_id or steal tab labels when
+            # no window is focused, Claude is covered/hidden, workspace mismatches, or the active
+            # tab label is already owned by another live session.
             if (
-                not self.foreground_workspace
-                or self.foreground_workspace.lower() == ws_key
+                focused_win is not None
+                and focused_win.window_focused
+                and (focused_win.claude_visible or not focused_win.has_claude_tabs)
+                and self._window_matches_session(focused_win, info)
             ):
-                self.active_session_id = info.session_id
+                active_tab = (focused_win.active_claude_tab_label or "").strip()
+                ws_sessions = self._sessions_for_window(focused_win)
+                tab_owned_by_other = bool(active_tab) and self._tab_label_owned_by_other(
+                    active_tab,
+                    info,
+                    ws_sessions,
+                )
+                if (
+                    self.active_session_id is None
+                    and not self.paused_non_vscode
+                    and not self.paused_hidden_claude
+                    and not tab_owned_by_other
+                ):
+                    self.active_session_id = info.session_id
+
+                if focused_win.claude_visible and active_tab and not tab_owned_by_other:
+                    other_active_on_diff_tab = any(
+                        other.session_id != info.session_id
+                        and other.session_id == self.active_session_id
+                        and other.tab_label.strip().lower() != active_tab.lower()
+                        for other in ws_sessions
+                    )
+                    if (
+                        info.session_id == self.active_session_id
+                        or (self.active_session_id is None and not other_active_on_diff_tab)
+                        or not other_active_on_diff_tab
+                    ):
+                        self._maybe_bind_session_tab_label(info, focused_win)
+        else:
+            # Legacy Win32 path (no fresh companion): activate if matching or unknown foreground
+            if (
+                self.active_session_id is None
+                and not self.paused_non_vscode
+                and not self.paused_hidden_claude
+            ):
+                if (
+                    not self.foreground_workspace
+                    or self.foreground_workspace.lower() == ws_key
+                ):
+                    self.active_session_id = info.session_id
 
         self._notify_change()
         return info
@@ -481,6 +559,358 @@ class VoiceHubEngine:
         return None
 
     # ------------------------------------------------------------------
+    # Pause Predicate & Companion Multi-Window Focus Aggregation
+    # ------------------------------------------------------------------
+
+    def _is_turn_paused(self, session_id: str) -> bool:
+        self._prune_stale_companion_windows()
+        return (
+            self.muted
+            or self.paused_non_vscode
+            or self.paused_hidden_claude
+            or self.active_session_id != session_id
+        )
+
+    def _cancel_blur_debounce(self) -> None:
+        handle = self._blur_debounce_handle
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+            self._blur_debounce_handle = None
+
+    def _prune_stale_companion_windows(self) -> list[_VSCodeWindowState]:
+        """Remove expired companion windows; clear paused_hidden_claude if companion went stale."""
+        now = time.monotonic()
+        stale_ids = [
+            wid
+            for wid, ws in self._vscode_windows.items()
+            if (now - ws.last_seen_ts) > self._companion_ttl_sec
+        ]
+        for wid in stale_ids:
+            self._vscode_windows.pop(wid, None)
+
+        fresh = list(self._vscode_windows.values())
+        if not fresh and self.paused_hidden_claude:
+            self.paused_hidden_claude = False
+            if self.active_session_id and not self.muted and not self.paused_non_vscode:
+                self._wake_session(self.active_session_id)
+        return fresh
+
+    def _is_companion_fresh(self) -> bool:
+        return bool(self._prune_stale_companion_windows())
+
+    def _get_focused_companion_window(self) -> _VSCodeWindowState | None:
+        fresh = self._prune_stale_companion_windows()
+        focused = [w for w in fresh if w.window_focused]
+        if not focused:
+            return None
+        return max(focused, key=lambda w: w.seq)
+
+    @staticmethod
+    def _window_workspace_name(win: _VSCodeWindowState) -> str:
+        if win.workspace_name and win.workspace_name.strip():
+            return win.workspace_name.strip()
+        if win.workspace_path and win.workspace_path.strip():
+            return _workspace_name_from_cwd(win.workspace_path)
+        return ""
+
+    def _window_matches_session(self, win: _VSCodeWindowState, sess: SessionInfo) -> bool:
+        if win.workspace_path and win.workspace_path.strip():
+            win_canon = _canonical_cwd_key(win.workspace_path)
+            sess_canon = _canonical_cwd_key(sess.cwd)
+            if win_canon and sess_canon and win_canon == sess_canon:
+                return True
+        win_ws = self._window_workspace_name(win).lower()
+        if win_ws and sess.workspace_name.lower() == win_ws:
+            return True
+        return False
+
+    def _sessions_for_window(self, win: _VSCodeWindowState) -> list[SessionInfo]:
+        return [s for s in self.sessions.values() if self._window_matches_session(win, s)]
+
+    def _tab_label_owned_by_other(
+        self,
+        tab_label: str,
+        sess: SessionInfo,
+        workspace_sessions: list[SessionInfo],
+    ) -> bool:
+        target = tab_label.strip().lower()
+        if not target:
+            return False
+        return any(
+            other.session_id != sess.session_id and other.tab_label.strip().lower() == target
+            for other in workspace_sessions
+        )
+
+    def _maybe_bind_session_tab_label(
+        self,
+        sess: SessionInfo,
+        win: _VSCodeWindowState,
+    ) -> None:
+        """Bind `sess.tab_label` without ever stealing another live session's tab label."""
+        if not win.window_focused or not win.claude_visible:
+            return
+        active_tab = (win.active_claude_tab_label or "").strip()
+        if not active_tab:
+            return
+        if not self._window_matches_session(win, sess):
+            return
+
+        ws_sessions = self._sessions_for_window(win)
+        if self._tab_label_owned_by_other(active_tab, sess, ws_sessions):
+            return
+
+        # Rename detection: if this active session's previous tab_label disappeared from
+        # all_claude_tab_labels and active_tab is unbound, rebind cleanly.
+        if sess.tab_label:
+            if sess.tab_label.strip().lower() == active_tab.lower():
+                return
+            all_lower = {lbl.strip().lower() for lbl in win.all_claude_tab_labels if lbl.strip()}
+            if (
+                sess.session_id == self.active_session_id
+                and all_lower
+                and sess.tab_label.strip().lower() not in all_lower
+            ):
+                sess.tab_label = active_tab
+            return
+
+        # Keep _maybe_bind_session_tab_label reusable from both register_session() and converse()
+        # (including first-turn converse() where last_converse_ts was just initialized).
+        if sess.session_id == self.active_session_id or self.active_session_id is None:
+            sess.tab_label = active_tab
+
+    def _match_session_for_vscode_window(
+        self,
+        win: _VSCodeWindowState,
+    ) -> SessionInfo | None:
+        """Resolve which session belongs to the focused VS Code window & active Claude tab.
+
+        Priority:
+          1. Exact case-insensitive match on `session.tab_label == active_claude_tab_label`
+          2. Exact case-insensitive match on `session.label == active_claude_tab_label`
+          3. Workspace fallback ONLY among unbound (`tab_label == ""`) sessions.
+             If `active_claude_tab_label` is non-empty and all sessions in the workspace are
+             already bound to other tabs, return None (pausing enrolled tabs when user moves
+             to an unenrolled tab).
+        """
+        ws_sessions = self._sessions_for_window(win)
+        if not ws_sessions:
+            return None
+
+        active_tab = (win.active_claude_tab_label or "").strip()
+        active_tab_lower = active_tab.lower()
+
+        if active_tab_lower:
+            # 1. Exact match on bound tab_label
+            tab_matches = [
+                s for s in ws_sessions if s.tab_label.strip().lower() == active_tab_lower
+            ]
+            if tab_matches:
+                return max(tab_matches, key=lambda s: (s.last_converse_ts, s.last_seen_ts))
+
+            # Rename detection: if currently active session in this workspace had its old tab_label
+            # disappear from all_claude_tab_labels and active_tab is unbound, rebind it.
+            all_lower = {lbl.strip().lower() for lbl in win.all_claude_tab_labels if lbl.strip()}
+            if all_lower and self.active_session_id:
+                cur_active = next(
+                    (s for s in ws_sessions if s.session_id == self.active_session_id),
+                    None,
+                )
+                if (
+                    cur_active is not None
+                    and cur_active.tab_label
+                    and cur_active.tab_label.strip().lower() not in all_lower
+                    and not self._tab_label_owned_by_other(active_tab, cur_active, ws_sessions)
+                ):
+                    cur_active.tab_label = active_tab
+                    return cur_active
+
+            # 2. Exact match on session.label
+            label_matches = [
+                s for s in ws_sessions if s.label.strip().lower() == active_tab_lower
+            ]
+            if label_matches:
+                chosen = max(label_matches, key=lambda s: (s.last_converse_ts, s.last_seen_ts))
+                if not chosen.tab_label and not self._tab_label_owned_by_other(active_tab, chosen, ws_sessions):
+                    chosen.tab_label = active_tab
+                return chosen
+
+            # 3. Unbound fallback only
+            unbound = [s for s in ws_sessions if not s.tab_label.strip()]
+            if not unbound:
+                return None
+
+            chosen = self._pick_preferred_in_list(unbound)
+            if (
+                chosen is not None
+                and (len(unbound) == 1 or chosen.session_id == self.active_session_id)
+                and not self._tab_label_owned_by_other(active_tab, chosen, ws_sessions)
+            ):
+                chosen.tab_label = active_tab
+            return chosen
+
+        # No active_claude_tab_label (e.g. sidebar-only mode): match workspace normally
+        return self._pick_preferred_in_list(ws_sessions)
+
+    def _pick_preferred_in_list(self, candidates: list[SessionInfo]) -> SessionInfo | None:
+        if not candidates:
+            return None
+        if self.pinned_session_id:
+            for sess in candidates:
+                if sess.session_id == self.pinned_session_id:
+                    return sess
+        if any(s.last_converse_ts > 0.0 for s in candidates):
+            return max(candidates, key=lambda s: s.last_converse_ts)
+        return candidates[0]
+
+    def _apply_blur_pause(self, expected_seq: int) -> None:
+        """Finalize paused_non_vscode after blur debounce if no VS Code window regained focus."""
+        self._blur_debounce_handle = None
+        if self._shutdown_requested or expected_seq != self._blur_debounce_seq:
+            return
+        if not self.follow_focus:
+            return
+        focused_win = self._get_focused_companion_window()
+        if focused_win is not None:
+            return
+        self.paused_non_vscode = True
+        self._cancel_background_audio()
+        if self.active_session_id:
+            self._preempt_session_for_switch(
+                self.active_session_id,
+                reason="non_vscode",
+            )
+        self._notify_change()
+
+    def _schedule_blur_debounce(self) -> None:
+        self._cancel_blur_debounce()
+        self._blur_debounce_seq += 1
+        seq = self._blur_debounce_seq
+        try:
+            loop = asyncio.get_running_loop()
+            self._blur_debounce_handle = loop.call_later(
+                self._blur_debounce_sec,
+                self._apply_blur_pause,
+                seq,
+            )
+        except RuntimeError:
+            # Synchronous context without an active event loop: apply immediately.
+            self._apply_blur_pause(seq)
+
+    def on_vscode_focus(self, req: VSCodeFocusRequest) -> dict[str, Any]:
+        """Process a VS Code companion extension focus/tab-visibility snapshot."""
+        now = time.monotonic()
+        self._focus_seq += 1
+        seq = self._focus_seq
+
+        state = _VSCodeWindowState(
+            window_id=req.window_id,
+            workspace_path=req.workspace_path,
+            workspace_name=req.workspace_name or _workspace_name_from_cwd(req.workspace_path),
+            window_focused=req.window_focused,
+            has_claude_tabs=req.has_claude_tabs,
+            claude_visible=req.claude_visible,
+            active_claude_tab_label=req.active_claude_tab_label,
+            visible_claude_tabs=list(req.visible_claude_tabs),
+            all_claude_tab_labels=list(req.all_claude_tab_labels),
+            overlay_suppressed=req.overlay_suppressed,
+            last_seen_ts=now,
+            seq=seq,
+        )
+        if req.window_focused:
+            for other_id, other_state in self._vscode_windows.items():
+                if other_id != req.window_id and other_state.window_focused:
+                    other_state.window_focused = False
+
+        self._vscode_windows[req.window_id] = state
+        self._prune_stale_companion_windows()
+
+        focused_win = self._get_focused_companion_window()
+
+        if not self.follow_focus:
+            if focused_win is not None:
+                self._cancel_blur_debounce()
+                ws_name = self._window_workspace_name(focused_win)
+                if ws_name:
+                    self.foreground_workspace = ws_name
+            self._notify_change()
+            return self._vscode_focus_ack()
+
+        if focused_win is None:
+            # No VS Code window currently reports focused=True. Debounce 150ms to absorb
+            # Window A blur arriving just before Window B focus.
+            if not self.paused_non_vscode:
+                self._schedule_blur_debounce()
+            self._notify_change()
+            return self._vscode_focus_ack()
+
+        # Only an incoming request reporting window_focused=True may clear paused_non_vscode.
+        # An unfocused heartbeat (req.window_focused=False) must never wake a non-VS-Code pause
+        # even if another window still had window_focused=True cached.
+        if not req.window_focused and self.paused_non_vscode:
+            self._notify_change()
+            return self._vscode_focus_ack()
+
+        # A VS Code window is focused: cancel any pending blur debounce immediately.
+        self._cancel_blur_debounce()
+        was_paused_non_vscode = self.paused_non_vscode
+        was_paused_hidden = self.paused_hidden_claude
+        if req.window_focused:
+            self.paused_non_vscode = False
+
+        ws_name = self._window_workspace_name(focused_win)
+        if ws_name:
+            self.foreground_workspace = ws_name
+
+        # Claude hidden check: if this VS Code window has Claude editor tabs open
+        # (`has_claude_tabs=True`) and NONE of them are currently visible (`claude_visible=False`),
+        # pause voice mode. Sidebar-only windows (`has_claude_tabs=False`) stay active.
+        if focused_win.has_claude_tabs and not focused_win.claude_visible:
+            self.paused_hidden_claude = True
+            self._cancel_background_audio()
+            if self.active_session_id:
+                self._preempt_session_for_switch(
+                    self.active_session_id,
+                    reason="hidden_claude",
+                )
+            self._notify_change()
+            return self._vscode_focus_ack()
+
+        # Claude is visible (or sidebar-only mode) in the focused VS Code window.
+        self.paused_hidden_claude = False
+        matched = self._match_session_for_vscode_window(focused_win)
+        new_id = matched.session_id if matched is not None else None
+        old_id = self.active_session_id
+
+        if new_id != old_id:
+            if old_id is not None:
+                self._preempt_session_for_switch(old_id, reason="focus_switch")
+            self.active_session_id = new_id
+            if new_id is not None:
+                self._wake_session(new_id)
+                if old_id is not None:
+                    self._schedule_focus_chime()
+        elif (was_paused_non_vscode or was_paused_hidden) and new_id is not None:
+            self._wake_session(new_id)
+
+        self._notify_change()
+        return self._vscode_focus_ack()
+
+    def _vscode_focus_ack(self) -> dict[str, Any]:
+        companion_connected = self._is_companion_fresh()
+        paused = self.muted or self.paused_non_vscode or self.paused_hidden_claude
+        return {
+            "ok": True,
+            "active_session_id": self.active_session_id,
+            "paused": paused,
+            "paused_non_vscode": self.paused_non_vscode,
+            "paused_hidden_claude": self.paused_hidden_claude,
+            "companion_connected": companion_connected,
+        }
+
+    # ------------------------------------------------------------------
     # 3-State Lossless Interruption & Follow-Focus
     # ------------------------------------------------------------------
 
@@ -573,6 +1003,11 @@ class VoiceHubEngine:
             return
 
         if not event.is_vscode:
+            self._cancel_blur_debounce()
+            # Clear cached window_focused on all companion windows so stale focused=True entries
+            # cannot falsely unpause when another VS Code window sends a background heartbeat.
+            for win_state in self._vscode_windows.values():
+                win_state.window_focused = False
             self.paused_non_vscode = True
             self._cancel_background_audio()
             if self.active_session_id:
@@ -583,7 +1018,13 @@ class VoiceHubEngine:
             self._notify_change()
             return
 
-        # Foreground is a VS Code window
+        # While the native VS Code companion extension is fresh, it owns VS Code tab visibility
+        # and multi-tab routing. Win32 FocusWatcher only updates foreground_title/workspace here.
+        if self._is_companion_fresh():
+            self._notify_change()
+            return
+
+        # Foreground is a VS Code window (legacy Win32 fallback when companion is not connected)
         was_paused = self.paused_non_vscode
         self.paused_non_vscode = False
 
@@ -620,6 +1061,7 @@ class VoiceHubEngine:
         old_id = self.active_session_id
         self.pinned_session_id = target.session_id
         self.paused_non_vscode = False
+        self.paused_hidden_claude = False
 
         if old_id is not None and old_id != target.session_id:
             self._preempt_session_for_switch(old_id, reason="focus_switch")
@@ -633,7 +1075,7 @@ class VoiceHubEngine:
         return target
 
     def toggle_mute(self, muted: bool | None = None) -> bool:
-        """Toggle or explicitly set Hub mute state, immediately halting active audio if muted."""
+        """Toggle or explicitly set Hub mute/pause state, parking active audio sessions."""
         new_muted = (not self.muted) if muted is None else bool(muted)
         self.muted = new_muted
         if self.muted:
@@ -646,7 +1088,7 @@ class VoiceHubEngine:
                         sess.interrupted_say = rt.current_say
                     if rt.cancel_event is not None:
                         rt.cancel_event.set()
-                    sess.state = SessionState.IDLE
+                    sess.state = SessionState.PARKED
         self._wake_all_sessions()
         self._notify_change()
         return self.muted
@@ -654,9 +1096,12 @@ class VoiceHubEngine:
     def set_follow_focus(self, enabled: bool) -> bool:
         """Enable or disable Follow-Focus automatic window switching."""
         self.follow_focus = bool(enabled)
-        if not self.follow_focus and self.paused_non_vscode:
+        if not self.follow_focus:
+            self._cancel_blur_debounce()
+            was_paused = self.paused_non_vscode or self.paused_hidden_claude
             self.paused_non_vscode = False
-            if self.active_session_id:
+            self.paused_hidden_claude = False
+            if was_paused and self.active_session_id:
                 self._wake_session(self.active_session_id)
         self._notify_change()
         return self.follow_focus
@@ -807,12 +1252,27 @@ class VoiceHubEngine:
                 rt.cancel_reason = ""
 
             session.enrolled_voice = True
+            was_first_turn = session.last_converse_ts == 0.0
             session.last_converse_ts = time.time()
             session.last_seen_ts = session.last_converse_ts
             session.provider = decision.provider
             session.compliance_reason = decision.reason
 
-            if self.muted:
+            # Opportunistically bind tab_label on active/first turn if companion knows the active tab
+            focused_win = self._get_focused_companion_window()
+            if (
+                focused_win is not None
+                and focused_win.window_focused
+                and focused_win.claude_visible
+                and (
+                    self.active_session_id == session.session_id
+                    or (was_first_turn and self.active_session_id is None)
+                )
+                and self._window_matches_session(focused_win, session)
+            ):
+                self._maybe_bind_session_tab_label(session, focused_win)
+
+            if self.muted and not req.expect_reply:
                 return ConverseResponse(
                     status="muted",
                     active_session_id=self.active_session_id,
@@ -824,7 +1284,13 @@ class VoiceHubEngine:
 
             pending_say = self._compose_spoken_text(req.say, req.grammar_tip)
             already_spoke = not bool(pending_say)
-            deadline = time.monotonic() + float(req.max_wait_sec)
+            max_wait = float(req.max_wait_sec)
+            turn_start = time.monotonic()
+            overall_deadline = turn_start + min(max_wait + 60.0, 240.0)
+            pause_started: float | None = None
+            park_deadline: float | None = None
+            tts_interrupted_in_turn = False
+            tts_interrupted_by_mute = False
             repeat_count = 0
 
             while True:
@@ -847,7 +1313,7 @@ class VoiceHubEngine:
                         hint="Voice Hub is shutting down.",
                     )
 
-                if self.muted:
+                if self.muted and not req.expect_reply:
                     session.state = SessionState.IDLE
                     self._notify_change()
                     return ConverseResponse(
@@ -860,17 +1326,51 @@ class VoiceHubEngine:
                         hint="Voice Hub is muted.",
                     )
 
-                # Wait-for-focus gate (bounded by req.max_wait_sec)
-                if self.paused_non_vscode or self.active_session_id != session.session_id:
+                # Unified pause/wait gate covering muted, non-VS-Code, hidden Claude tab, and tab switch
+                if self._is_turn_paused(session.session_id):
                     if _is_ended():
                         return _ended_response()
                     if _is_superseded():
                         return _superseded_response(pending_say)
 
+                    if not req.expect_reply and self.muted:
+                        session.state = SessionState.IDLE
+                        self._notify_change()
+                        return ConverseResponse(
+                            status="muted",
+                            active_session_id=self.active_session_id,
+                            active_label=self._label_for(self.active_session_id),
+                            provider_used=provider_used,
+                            compliance_note=decision.reason,
+                            spoken_text=pending_say,
+                            hint="Voice Hub is muted.",
+                        )
+
+                    now = time.monotonic()
+                    if pause_started is None:
+                        pause_started = now
+                        park_deadline = min(pause_started + max_wait, overall_deadline)
+                    if self.muted and tts_interrupted_in_turn:
+                        tts_interrupted_by_mute = True
+
                     session.state = SessionState.PARKED
                     self._notify_change()
-                    remaining = deadline - time.monotonic()
+                    assert park_deadline is not None
+                    remaining = park_deadline - now
                     if remaining <= 0.0:
+                        session.state = SessionState.IDLE
+                        self._notify_change()
+                        if self.muted:
+                            return ConverseResponse(
+                                status="muted",
+                                active_session_id=self.active_session_id,
+                                active_label=self._label_for(self.active_session_id),
+                                provider_used=provider_used,
+                                compliance_note=decision.reason,
+                                spoken_text=pending_say,
+                                should_retry=False,
+                                hint="Paused timeout reached; voice mode closed cleanly.",
+                            )
                         return ConverseResponse(
                             status="parked_timeout",
                             active_session_id=self.active_session_id,
@@ -879,10 +1379,19 @@ class VoiceHubEngine:
                             compliance_note=decision.reason,
                             spoken_text=pending_say,
                             should_retry=False,
-                            hint="User is focused on another window; wait quietly until they return.",
+                            hint="Paused timeout reached; voice mode closed cleanly.",
                         )
 
-                    if pending_say and not already_spoke and not rt.notified_waiting:
+                    # Only enqueue background waiting notice when user is in ANOTHER active VS Code session
+                    # (suppress completely when muted, non-VS-Code, or Claude tab is hidden).
+                    if (
+                        pending_say
+                        and not already_spoke
+                        and not rt.notified_waiting
+                        and not self.muted
+                        and not self.paused_non_vscode
+                        and not self.paused_hidden_claude
+                    ):
                         if _is_ended():
                             return _ended_response()
                         rt.notified_waiting = True
@@ -896,13 +1405,28 @@ class VoiceHubEngine:
                         return _ended_response()
                     if _is_superseded():
                         return _superseded_response(pending_say)
-                    if not self.paused_non_vscode and self.active_session_id == session.session_id:
+                    if not self._is_turn_paused(session.session_id):
                         continue
                     try:
                         await asyncio.wait_for(rt.wake_event.wait(), timeout=min(remaining, 0.25))
                     except asyncio.TimeoutError:
                         pass
                     continue
+
+                # Exiting a pause episode (or zero-gap TTS-mute resume): decide whether
+                # interrupted TTS should replay or skip to LISTENING, and reset flags cleanly.
+                if pause_started is not None:
+                    paused_duration = time.monotonic() - pause_started
+                    pause_started = None
+                    park_deadline = None
+                else:
+                    paused_duration = 0.0
+
+                if tts_interrupted_in_turn:
+                    if tts_interrupted_by_mute or paused_duration >= self._replay_cutoff_sec:
+                        already_spoke = True
+                    tts_interrupted_in_turn = False
+                    tts_interrupted_by_mute = False
 
                 # Yield any playing background notice so active window gets immediate hardware access
                 self._cancel_background_audio()
@@ -913,12 +1437,13 @@ class VoiceHubEngine:
                     if _is_superseded():
                         return _superseded_response(pending_say)
 
-                    # Re-verify focus & mute inside audio lock
-                    if self.muted or self.paused_non_vscode or self.active_session_id != session.session_id:
+                    # Re-verify pause/focus state inside audio lock
+                    if self._is_turn_paused(session.session_id):
                         continue
 
                     rt.notified_waiting = False
                     session.pending_notice = None
+                    barged_wav: bytes | None = None
 
                     # -------------------- SPEAK PHASE --------------------
                     if pending_say and not already_spoke:
@@ -968,29 +1493,27 @@ class VoiceHubEngine:
                         if _is_superseded():
                             rt.cancel_event = None
                             return _superseded_response(pending_say)
-                        if (
-                            stop_event.is_set()
-                            or self.muted
-                            or self.paused_non_vscode
-                            or self.active_session_id != session.session_id
-                        ):
+                        if stop_event.is_set() or self._is_turn_paused(session.session_id):
                             rt.cancel_event = None
+                            rt.current_say = ""
                             session.interrupted_say = pending_say
-                            if self.muted:
+                            tts_interrupted_in_turn = True
+                            tts_interrupted_by_mute = self.muted or rt.cancel_reason == "muted"
+                            if not req.expect_reply:
+                                if self.muted:
+                                    session.state = SessionState.IDLE
+                                    self._notify_change()
+                                    return ConverseResponse(
+                                        status="muted",
+                                        active_session_id=self.active_session_id,
+                                        active_label=self._label_for(self.active_session_id),
+                                        provider_used=provider_used,
+                                        compliance_note=decision.reason,
+                                        spoken_text=pending_say,
+                                        hint="Muted during speech synthesis.",
+                                    )
                                 session.state = SessionState.IDLE
                                 self._notify_change()
-                                return ConverseResponse(
-                                    status="muted",
-                                    active_session_id=self.active_session_id,
-                                    active_label=self._label_for(self.active_session_id),
-                                    provider_used=provider_used,
-                                    compliance_note=decision.reason,
-                                    spoken_text=pending_say,
-                                    hint="Muted during speech synthesis.",
-                                )
-                            session.state = SessionState.PARKED
-                            self._notify_change()
-                            if not req.expect_reply:
                                 return ConverseResponse(
                                     status="paused",
                                     active_session_id=self.active_session_id,
@@ -1000,9 +1523,17 @@ class VoiceHubEngine:
                                     spoken_text=pending_say,
                                     hint="Playback paused due to window focus switch.",
                                 )
+                            session.state = SessionState.PARKED
+                            self._notify_change()
                             continue
 
                         playback_warning = ""
+                        use_barge_in = (
+                            req.expect_reply
+                            and req.test_audio_wav_b64 is None
+                            and self.config.audio.barge_in_enabled
+                            and hasattr(self._audio, "play_wav_with_barge_in")
+                        )
                         if req.test_audio_wav_b64 is not None:
                             # Synthetic test-audio mode: skip physical speaker output if no output device exists
                             devices = self._audio.list_devices()
@@ -1023,6 +1554,34 @@ class VoiceHubEngine:
                                     playback_warning = f"Audio playback skipped (no active speaker): {exc}"
                                 finally:
                                     rt.cancel_event = None
+                        elif use_barge_in:
+                            try:
+                                completed, barged_wav = await asyncio.to_thread(
+                                    self._audio.play_wav_with_barge_in,
+                                    wav_bytes,
+                                    stop_event,
+                                    self.config.audio,
+                                )
+                            except Exception as exc:
+                                rt.cancel_event = None
+                                rt.current_say = ""
+                                if _is_ended():
+                                    return _ended_response()
+                                if _is_superseded():
+                                    return _superseded_response(pending_say)
+                                session.state = SessionState.IDLE
+                                self._notify_change()
+                                return ConverseResponse(
+                                    status="error",
+                                    active_session_id=self.active_session_id,
+                                    active_label=session.label,
+                                    provider_used=provider_used,
+                                    compliance_note=decision.reason,
+                                    spoken_text=pending_say,
+                                    hint=f"Audio playback error (if on Dev Box RDP, ensure Remote Audio redirection is enabled and reconnect RDP): {exc}",
+                                )
+                            finally:
+                                rt.cancel_event = None
                         else:
                             try:
                                 completed = await asyncio.to_thread(
@@ -1059,23 +1618,38 @@ class VoiceHubEngine:
                         if _is_superseded():
                             return _superseded_response(pending_say)
 
-                        if not completed or stop_event.is_set():
+                        if (
+                            barged_wav is not None
+                            and not stop_event.is_set()
+                            and not self._is_turn_paused(session.session_id)
+                        ):
+                            # User spoke over TTS via headphone full-duplex barge-in:
+                            # skip record_utterance() and send captured WAV straight to STT.
+                            already_spoke = True
+                            session.interrupted_say = None
+                            rt.current_say = ""
+                            rt.last_spoken_turn_ts = time.monotonic()
+                        elif not completed or stop_event.is_set() or self._is_turn_paused(session.session_id):
+                            barged_wav = None
+                            rt.current_say = ""
                             session.interrupted_say = pending_say
-                            if self.muted:
+                            tts_interrupted_in_turn = True
+                            tts_interrupted_by_mute = self.muted or rt.cancel_reason == "muted"
+                            if not req.expect_reply:
+                                if self.muted:
+                                    session.state = SessionState.IDLE
+                                    self._notify_change()
+                                    return ConverseResponse(
+                                        status="muted",
+                                        active_session_id=self.active_session_id,
+                                        active_label=self._label_for(self.active_session_id),
+                                        provider_used=provider_used,
+                                        compliance_note=decision.reason,
+                                        spoken_text=pending_say,
+                                        hint="Playback interrupted because Hub was muted.",
+                                    )
                                 session.state = SessionState.IDLE
                                 self._notify_change()
-                                return ConverseResponse(
-                                    status="muted",
-                                    active_session_id=self.active_session_id,
-                                    active_label=self._label_for(self.active_session_id),
-                                    provider_used=provider_used,
-                                    compliance_note=decision.reason,
-                                    spoken_text=pending_say,
-                                    hint="Playback interrupted because Hub was muted.",
-                                )
-                            session.state = SessionState.PARKED
-                            self._notify_change()
-                            if not req.expect_reply:
                                 return ConverseResponse(
                                     status="paused",
                                     active_session_id=self.active_session_id,
@@ -1085,12 +1659,14 @@ class VoiceHubEngine:
                                     spoken_text=pending_say,
                                     hint="Playback interrupted because focus switched.",
                                 )
+                            session.state = SessionState.PARKED
+                            self._notify_change()
                             continue
-
-                        already_spoke = True
-                        session.interrupted_say = None
-                        rt.current_say = ""
-                        rt.last_spoken_turn_ts = time.monotonic()
+                        else:
+                            already_spoke = True
+                            session.interrupted_say = None
+                            rt.current_say = ""
+                            rt.last_spoken_turn_ts = time.monotonic()
 
                     if not req.expect_reply:
                         session.state = SessionState.IDLE
@@ -1109,64 +1685,57 @@ class VoiceHubEngine:
                         return _ended_response()
                     if _is_superseded():
                         return _superseded_response(pending_say)
-                    if self.muted or self.paused_non_vscode or self.active_session_id != session.session_id:
+                    if self._is_turn_paused(session.session_id):
                         continue
 
-                    session.state = SessionState.LISTENING
-                    stop_event = threading.Event()
-                    rt.cancel_event = stop_event
-                    rt.cancel_reason = ""
-                    self._notify_change()
-
-                    if req.test_audio_wav_b64 is not None:
-                        try:
-                            wav_in: bytes | None = base64.b64decode(req.test_audio_wav_b64)
-                            rec_status = "ok"
-                        except Exception as exc:
-                            wav_in = None
-                            rec_status = f"error:invalid test_audio_wav_b64 ({exc})"
-                        rt.cancel_event = None
-                    else:
-                        try:
-                            wav_in, rec_status = await asyncio.to_thread(
-                                self._audio.record_utterance,
-                                stop_event,
-                                self.config.audio,
-                            )
-                        except Exception as exc:
-                            wav_in = None
-                            rec_status = f"error:{exc}"
-                        finally:
-                            rt.cancel_event = None
-
-                    if _is_ended():
-                        return _ended_response()
-                    if _is_superseded():
-                        return _superseded_response(pending_say)
-
-                    # Lossless State-2 interruption: discard partial audio completely!
-                    if (
-                        rec_status == "interrupted"
-                        or stop_event.is_set()
-                        or self.paused_non_vscode
-                        or self.active_session_id != session.session_id
-                    ):
-                        wav_in = None
-                        if self.muted:
-                            session.state = SessionState.IDLE
-                            self._notify_change()
-                            return ConverseResponse(
-                                status="muted",
-                                active_session_id=self.active_session_id,
-                                active_label=self._label_for(self.active_session_id),
-                                provider_used=provider_used,
-                                compliance_note=decision.reason,
-                                spoken_text=pending_say,
-                                hint="Listening aborted because Hub was muted.",
-                            )
-                        session.state = SessionState.PARKED
+                    if barged_wav is not None:
+                        wav_in: bytes | None = barged_wav
+                        rec_status = "ok"
+                        session.state = SessionState.LISTENING
                         self._notify_change()
-                        continue
+                    else:
+                        session.state = SessionState.LISTENING
+                        stop_event = threading.Event()
+                        rt.cancel_event = stop_event
+                        rt.cancel_reason = ""
+                        self._notify_change()
+
+                        if req.test_audio_wav_b64 is not None:
+                            try:
+                                wav_in = base64.b64decode(req.test_audio_wav_b64)
+                                rec_status = "ok"
+                            except Exception as exc:
+                                wav_in = None
+                                rec_status = f"error:invalid test_audio_wav_b64 ({exc})"
+                            rt.cancel_event = None
+                        else:
+                            try:
+                                wav_in, rec_status = await asyncio.to_thread(
+                                    self._audio.record_utterance,
+                                    stop_event,
+                                    self.config.audio,
+                                )
+                            except Exception as exc:
+                                wav_in = None
+                                rec_status = f"error:{exc}"
+                            finally:
+                                rt.cancel_event = None
+
+                        if _is_ended():
+                            return _ended_response()
+                        if _is_superseded():
+                            return _superseded_response(pending_say)
+
+                        # Lossless State-2 interruption: discard partial audio completely and park!
+                        if (
+                            rec_status == "interrupted"
+                            or stop_event.is_set()
+                            or self._is_turn_paused(session.session_id)
+                        ):
+                            wav_in = None
+                            session.state = SessionState.PARKED
+                            self._notify_change()
+                            continue
 
                     if rec_status == "silence":
                         session.state = SessionState.IDLE
@@ -1204,23 +1773,12 @@ class VoiceHubEngine:
                     )
                     provider_used = stt_provider
 
-                    # Check again in case session ended, was superseded, or focus changed while STT was in flight
+                    # Check again in case session ended, was superseded, or paused while STT was in flight
                     if _is_ended():
                         return _ended_response()
                     if _is_superseded():
                         return _superseded_response(pending_say)
-                    if self.muted:
-                        session.state = SessionState.IDLE
-                        self._notify_change()
-                        return ConverseResponse(
-                            status="muted",
-                            active_session_id=self.active_session_id,
-                            active_label=self._label_for(self.active_session_id),
-                            provider_used=provider_used,
-                            compliance_note=decision.reason,
-                            spoken_text=pending_say,
-                        )
-                    if self.paused_non_vscode or self.active_session_id != session.session_id:
+                    if self._is_turn_paused(session.session_id):
                         session.state = SessionState.PARKED
                         self._notify_change()
                         continue
@@ -1274,19 +1832,10 @@ class VoiceHubEngine:
 
                     if cmd.action == "pause":
                         self.toggle_mute(True)
-                        session.state = SessionState.IDLE
+                        already_spoke = True
+                        session.state = SessionState.PARKED
                         self._notify_change()
-                        return ConverseResponse(
-                            status="muted",
-                            transcript=rec_result.text,
-                            detected_language=rec_result.detected_language,
-                            active_session_id=self.active_session_id,
-                            active_label=session.label,
-                            provider_used=provider_used,
-                            compliance_note=decision.reason,
-                            spoken_text=pending_say,
-                            hint="Voice Hub paused/muted by voice command.",
-                        )
+                        continue
 
                     if cmd.action == "repeat":
                         replay_text = (
@@ -1412,7 +1961,9 @@ class VoiceHubEngine:
             )
 
         is_focused = (
-            not self.paused_non_vscode and self.active_session_id == session.session_id
+            not self.paused_non_vscode
+            and not self.paused_hidden_claude
+            and self.active_session_id == session.session_id
         )
         if is_focused or req.priority == "high":
             if req.priority == "high" and not is_focused:
@@ -1522,7 +2073,7 @@ class VoiceHubEngine:
         # Never interrupt active mic or active speaker; wait until speakers/mic are idle.
         wait_deadline = time.monotonic() + 30.0
         while not self._shutdown_requested:
-            if self.muted or self.paused_non_vscode:
+            if self.muted or self.paused_non_vscode or self.paused_hidden_claude:
                 return
             if not self._audio_lock.locked() and not self._any_session_using_audio():
                 break
@@ -1530,7 +2081,7 @@ class VoiceHubEngine:
                 return
             await asyncio.sleep(0.08)
 
-        if self._shutdown_requested or self.muted or self.paused_non_vscode:
+        if self._shutdown_requested or self.muted or self.paused_non_vscode or self.paused_hidden_claude:
             return
 
         async with self._audio_lock:
@@ -1538,6 +2089,7 @@ class VoiceHubEngine:
                 self._shutdown_requested
                 or self.muted
                 or self.paused_non_vscode
+                or self.paused_hidden_claude
                 or self._any_session_using_audio()
             ):
                 return
@@ -1548,7 +2100,12 @@ class VoiceHubEngine:
             self._bg_cancel_event = stop_event
             try:
                 wav, _ = await self._synthesize_with_fallback(item.text, voice, decision)
-                if stop_event.is_set() or self.muted or self.paused_non_vscode:
+                if (
+                    stop_event.is_set()
+                    or self.muted
+                    or self.paused_non_vscode
+                    or self.paused_hidden_claude
+                ):
                     return
                 await asyncio.to_thread(
                     self._audio.play_wav_interruptible,
@@ -1705,6 +2262,12 @@ class VoiceHubEngine:
     # ------------------------------------------------------------------
 
     def get_status(self) -> HubStatusResponse:
+        fresh_windows = self._prune_stale_companion_windows()
+        companion_connected = bool(fresh_windows)
+        overlay_suppressed = companion_connected and any(
+            w.overlay_suppressed for w in fresh_windows
+        )
+        paused = self.muted or self.paused_non_vscode or self.paused_hidden_claude
         return HubStatusResponse(
             version=__version__,
             pid=os.getpid(),
@@ -1712,6 +2275,10 @@ class VoiceHubEngine:
             muted=self.muted,
             follow_focus=self.follow_focus,
             paused_non_vscode=self.paused_non_vscode,
+            paused_hidden_claude=self.paused_hidden_claude,
+            paused=paused,
+            companion_connected=companion_connected,
+            overlay_suppressed=overlay_suppressed,
             active_session_id=self.active_session_id,
             pinned_session_id=self.pinned_session_id,
             foreground_title=self.foreground_title,
