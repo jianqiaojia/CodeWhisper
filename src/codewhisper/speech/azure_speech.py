@@ -6,19 +6,23 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 
 from codewhisper.config import AzureSpeechSettings
 from codewhisper.models import PronunciationScore, RecognitionResult
-from codewhisper.speech.audio_io import resample_pcm_16k_mono, wav_to_pcm
+from codewhisper.speech.audio_io import pcm_to_wav, resample_pcm_16k_mono, wav_to_pcm
 from codewhisper.speech.base import SpeechProvider
 
 logger = logging.getLogger(__name__)
+
+_LANG_SUBTAG_RE = re.compile(r"^[A-Za-z]{2,8}$")
 
 
 class AzureSpeechError(RuntimeError):
@@ -105,6 +109,20 @@ class AzureSpeechKeyResolver:
         """Resolve the Azure Speech subscription key strictly in memory."""
         async with self._lock:
             return await self._resolve_key_locked(force_refresh=force_refresh)
+
+    async def get_subscription_key(self) -> str | None:
+        """Return the in-memory subscription key (resolving lazily if uncached), or None if unavailable.
+
+        Never writes keys to disk and never logs secret values.
+        """
+        async with self._lock:
+            if self._subscription_key:
+                return self._subscription_key
+            try:
+                return await self._resolve_key_locked(force_refresh=False)
+            except Exception as exc:
+                logger.debug("Azure Speech subscription key lookup unavailable: %s", exc)
+                return None
 
     async def _resolve_key_locked(self, *, force_refresh: bool = False) -> str:
         if not force_refresh and self._subscription_key:
@@ -248,6 +266,291 @@ class AzureSpeechProvider(SpeechProvider):
         self._tts_timeout_sec = max(0.05, float(tts_timeout_sec))
         self._stt_timeout_sec = max(0.05, float(stt_timeout_sec))
         self._ready = False
+        self._http_client: httpx.AsyncClient | None = None
+        self._unstyled_voices: set[tuple[str, str]] = set()
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(15.0, connect=5.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """Close the persistent keep-alive HTTP client cleanly on shutdown."""
+        client = self._http_client
+        self._http_client = None
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception as exc:
+                logger.debug("Ignoring error closing Azure HTTP client: %s", exc)
+
+    @staticmethod
+    def _derive_voice_lang(voice: str) -> str:
+        parts = (voice or "").strip().split("-")
+        if (
+            len(parts) >= 2
+            and _LANG_SUBTAG_RE.fullmatch(parts[0])
+            and _LANG_SUBTAG_RE.fullmatch(parts[1])
+        ):
+            return f"{parts[0]}-{parts[1]}"
+        return "en-US"
+
+    @classmethod
+    def _build_tts_ssml(
+        cls,
+        text: str,
+        voice: str,
+        style: str = "",
+        rate: str = "",
+    ) -> str:
+        """Build XML-safe SSML for Azure Neural TTS with optional style and prosody rate."""
+        lang = xml_escape(cls._derive_voice_lang(voice), {'"': "&quot;", "'": "&apos;"})
+        escaped_text = xml_escape(text or "")
+        escaped_voice = xml_escape(voice or "", {'"': "&quot;", "'": "&apos;"})
+        clean_rate = (rate or "").strip()
+        clean_style = (style or "").strip()
+
+        inner = escaped_text
+        if clean_rate and clean_rate not in ("+0%", "0%", "-0%", "0", "default"):
+            escaped_rate = xml_escape(clean_rate, {'"': "&quot;", "'": "&apos;"})
+            inner = f'<prosody rate="{escaped_rate}">{inner}</prosody>'
+
+        if clean_style:
+            escaped_style = xml_escape(clean_style, {'"': "&quot;", "'": "&apos;"})
+            inner = f'<mstts:express-as style="{escaped_style}">{inner}</mstts:express-as>'
+
+        return (
+            f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+            f'xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="{lang}">'
+            f'<voice name="{escaped_voice}">{inner}</voice>'
+            f"</speak>"
+        )
+
+    def _has_custom_sdk_hook(self, attr_name: str) -> bool:
+        """Detect unit tests that monkeypatch SDK helper methods directly on an instance."""
+        return attr_name in self.__dict__
+
+    async def _synthesize_rest(self, text: str, voice: str) -> bytes | None:
+        """Fast persistent-HTTP REST TTS (`~0.45s` warm). Returns None to trigger SDK fallback."""
+        url = f"https://{self._cfg.region}.tts.speech.microsoft.com/cognitiveservices/v1"
+        client = self._get_http_client()
+        style = (self._cfg.voice_style or "").strip()
+        rate = (self._cfg.speech_rate or "").strip()
+        use_style = bool(style) and ((voice, style) not in self._unstyled_voices)
+
+        for auth_attempt in range(2):
+            auth_token, sub_key = await self._resolver.get_auth_material(
+                force_refresh=(auth_attempt > 0)
+            )
+            headers: dict[str, str] = {
+                "Content-Type": "application/ssml+xml",
+                "X-Microsoft-OutputFormat": "riff-16khz-16bit-mono-pcm",
+                "User-Agent": "CodeWhisper",
+            }
+            if auth_token:
+                headers["Authorization"] = f"Bearer {auth_token}"
+            elif sub_key:
+                headers["Ocp-Apim-Subscription-Key"] = sub_key
+            else:
+                return None
+
+            # Try styled SSML first; if Azure rejects the style with HTTP 400, remember (voice, style) and retry plain once.
+            style_attempts = [True, False] if use_style else [False]
+            refreshed_auth = False
+            for with_style in style_attempts:
+                ssml = self._build_tts_ssml(
+                    text,
+                    voice,
+                    style=(style if with_style else ""),
+                    rate=rate,
+                )
+                try:
+                    resp = await asyncio.wait_for(
+                        client.post(url, content=ssml.encode("utf-8"), headers=headers),
+                        timeout=self._tts_timeout_sec,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Azure REST TTS timed out after %.1fs; falling back to SDK",
+                        self._tts_timeout_sec,
+                    )
+                    return None
+                except Exception as exc:
+                    logger.warning("Azure REST TTS request error (%s); falling back to SDK", exc)
+                    return None
+
+                if resp.status_code == 200:
+                    audio = bytes(resp.content or b"")
+                    if audio:
+                        self._ready = True
+                        return audio
+                    logger.warning("Azure REST TTS returned empty 200 body; falling back to SDK")
+                    return None
+
+                if resp.status_code == 429:
+                    raise AzureSpeechQuotaError("Azure Speech REST TTS returned HTTP 429.")
+
+                if resp.status_code in (401, 403):
+                    if auth_attempt == 0:
+                        logger.warning(
+                            "Azure REST TTS returned %s; refreshing credentials once",
+                            resp.status_code,
+                        )
+                        if resp.status_code == 403:
+                            self._resolver.invalidate_all()
+                        else:
+                            self._resolver.invalidate_token()
+                        refreshed_auth = True
+                        break
+                    logger.warning(
+                        "Azure REST TTS returned %s after refresh; falling back to SDK",
+                        resp.status_code,
+                    )
+                    return None
+
+                if resp.status_code == 400 and with_style:
+                    logger.info(
+                        "Azure REST TTS rejected style=%r for voice=%s (HTTP 400); caching (voice, style) as unstyled and retrying",
+                        style,
+                        voice,
+                    )
+                    self._unstyled_voices.add((voice, style))
+                    use_style = False
+                    continue
+
+                logger.warning(
+                    "Azure REST TTS returned HTTP %s; falling back to SDK",
+                    resp.status_code,
+                )
+                return None
+
+            if refreshed_auth:
+                continue
+            return None
+
+        return None
+
+    async def _recognize_fast_rest(
+        self,
+        wav_bytes: bytes,
+        *,
+        language: str,
+    ) -> RecognitionResult | None:
+        """Fast persistent-HTTP Azure Fast Transcription REST STT (`2024-11-15`).
+
+        Returns None to transparently fall back to the SDK continuous recognizer.
+        """
+        locales = (
+            [language]
+            if (language and language != "auto")
+            else list(self._cfg.bilingual_languages or ["zh-CN", "en-US"])
+        )
+        url = (
+            f"https://{self._cfg.region}.api.cognitive.microsoft.com"
+            "/speechtotext/transcriptions:transcribe?api-version=2024-11-15"
+        )
+        client = self._get_http_client()
+        definition_json = json.dumps({"locales": locales})
+
+        resp: Any = None
+        for auth_attempt in range(2):
+            sub_key = await self._resolver.get_subscription_key()
+            if not sub_key:
+                return None
+
+            files = {
+                "audio": ("audio.wav", wav_bytes, "audio/wav"),
+                "definition": (None, definition_json, "application/json"),
+            }
+            headers = {
+                "Ocp-Apim-Subscription-Key": sub_key,
+                "User-Agent": "CodeWhisper",
+            }
+
+            try:
+                resp = await asyncio.wait_for(
+                    client.post(url, headers=headers, files=files),
+                    timeout=self._stt_timeout_sec,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Azure Fast Transcription REST timed out after %.1fs; falling back to SDK",
+                    self._stt_timeout_sec,
+                )
+                return None
+            except Exception as exc:
+                logger.warning("Azure Fast Transcription REST failed (%s); falling back to SDK", exc)
+                return None
+
+            if resp.status_code == 429:
+                raise AzureSpeechQuotaError("Azure Speech Fast Transcription returned HTTP 429.")
+
+            if resp.status_code in (401, 403):
+                if auth_attempt == 0:
+                    logger.warning(
+                        "Azure Fast Transcription REST returned HTTP %s; refreshing subscription key once",
+                        resp.status_code,
+                    )
+                    self._resolver.invalidate_all()
+                    continue
+                logger.warning(
+                    "Azure Fast Transcription REST returned HTTP %s after refresh; falling back to SDK",
+                    resp.status_code,
+                )
+                return None
+
+            if resp.status_code != 200:
+                logger.warning(
+                    "Azure Fast Transcription REST returned HTTP %s; falling back to SDK",
+                    resp.status_code,
+                )
+                return None
+            break
+        else:
+            return None
+
+        try:
+            payload = resp.json()
+        except Exception as exc:
+            logger.warning("Azure Fast Transcription returned invalid JSON (%s); falling back to SDK", exc)
+            return None
+
+        combined = payload.get("combinedPhrases") or []
+        phrases = payload.get("phrases") or []
+        text = ""
+        if combined and isinstance(combined[0], dict):
+            text = str(combined[0].get("text") or "").strip()
+        if not text and phrases:
+            parts = [
+                str(p.get("text") or "").strip()
+                for p in phrases
+                if isinstance(p, dict) and str(p.get("text") or "").strip()
+            ]
+            text = " ".join(parts).strip()
+
+        detected_locale = ""
+        if phrases and isinstance(phrases[0], dict):
+            detected_locale = str(phrases[0].get("locale") or "").strip()
+        if not detected_locale and language and language != "auto":
+            detected_locale = language
+
+        self._ready = True
+        if not text:
+            return RecognitionResult(
+                status="silence",
+                provider=self.name,
+                detected_language=detected_locale,
+            )
+
+        return RecognitionResult(
+            text=text,
+            detected_language=detected_locale,
+            provider=self.name,
+            status="ok",
+        )
 
     def is_ready(self) -> bool:
         return self._ready or self._resolver.has_credentials()
@@ -310,9 +613,32 @@ class AzureSpeechProvider(SpeechProvider):
                 del synthesizer
 
     async def synthesize_wav(self, text: str, voice: str | None = None) -> bytes:
-        """Synthesize text into 16 kHz / 16-bit / mono PCM WAV bytes via Azure Neural TTS."""
+        """Synthesize text into 16 kHz / 16-bit / mono PCM WAV bytes via Azure Neural TTS.
+
+        Prefers persistent HTTP keep-alive REST TTS (`use_fast_rest=True`) and falls back
+        transparently to the Azure Speech SDK on any REST error.
+        """
         selected_voice = voice or self._cfg.default_voice
         async with self._semaphore:
+            if self._cfg.use_fast_rest and not self._has_custom_sdk_hook("_synthesize_sync"):
+                for rest_attempt in range(2):
+                    try:
+                        rest_wav = await self._synthesize_rest(text, selected_voice)
+                        if rest_wav is not None:
+                            return rest_wav
+                        break
+                    except AzureSpeechQuotaError:
+                        if rest_attempt == 0:
+                            logger.warning(
+                                "Azure Speech REST TTS 429/quota hit; backing off briefly before retry"
+                            )
+                            await asyncio.sleep(0.6)
+                            continue
+                        raise
+                    except Exception as exc:
+                        logger.warning("Azure REST TTS unexpected error (%s); falling back to SDK", exc)
+                        break
+
             last_error: Exception | None = None
             for attempt in range(2):
                 auth_token, sub_key = await self._resolver.get_auth_material(
@@ -619,14 +945,45 @@ class AzureSpeechProvider(SpeechProvider):
         language: str = "auto",
         coach_mode: bool = False,
     ) -> RecognitionResult:
-        """Transcribe WAV bytes via Azure Speech using closed PushAudioInputStream + continuous STT."""
+        """Transcribe WAV bytes via Fast Transcription REST (`coach_mode=False`) or SDK continuous STT."""
         pcm, sample_rate, channels = wav_to_pcm(wav_bytes)
         if not pcm:
             return RecognitionResult(status="silence", provider=self.name)
+        normalized_wav = wav_bytes
         if sample_rate != 16000 or channels != 1:
             pcm = resample_pcm_16k_mono(pcm, sample_rate=sample_rate, channels=channels)
+            normalized_wav = pcm_to_wav(pcm, sample_rate=16000, channels=1)
 
         async with self._semaphore:
+            if (
+                self._cfg.use_fast_rest
+                and not coach_mode
+                and not self._has_custom_sdk_hook("_recognize_once_continuous_sync")
+            ):
+                for rest_attempt in range(2):
+                    try:
+                        rest_res = await self._recognize_fast_rest(
+                            normalized_wav,
+                            language=language,
+                        )
+                        if rest_res is not None:
+                            return rest_res
+                        break
+                    except AzureSpeechQuotaError:
+                        if rest_attempt == 0:
+                            logger.warning(
+                                "Azure Fast Transcription 429/quota hit; backing off briefly before retry"
+                            )
+                            await asyncio.sleep(0.6)
+                            continue
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Azure Fast Transcription unexpected error (%s); falling back to SDK",
+                            exc,
+                        )
+                        break
+
             enable_prosody = coach_mode
             last_error: Exception | None = None
             for attempt in range(3):

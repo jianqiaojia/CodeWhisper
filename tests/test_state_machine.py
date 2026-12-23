@@ -2562,3 +2562,270 @@ async def test_overlay_filters_standby_sessions_and_register_preserves_single_en
     overlay.stop()
     await engine.shutdown()
 
+
+def test_parse_voice_command_expanded_exit_phrases() -> None:
+    for phrase in (
+        "close voice",
+        "Close Voice Mode.",
+        "quit voice",
+        "end voice",
+        "turn off voice",
+        "结束语音",
+        "挂断！",
+    ):
+        assert parse_voice_command(phrase).action == "exit", phrase
+
+
+@pytest.mark.asyncio
+async def test_interrupt_speaking_aborts_playback_and_jumps_straight_to_listening_without_muting() -> None:
+    cfg = _make_config()
+    audio = FakeAudioManager()
+    audio.block_play = True
+    audio.block_record = True
+    azure = FakeSpeechProvider(transcripts=["new question right now"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    # When not speaking, interrupt_speaking returns interrupted=False cleanly
+    idle_res = engine.interrupt_speaking("s-cw")
+    assert idle_res["interrupted"] is False
+    assert idle_res["reason"] == "not_speaking"
+
+    task = asyncio.create_task(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="This is a long spoken explanation that the user wants to interrupt.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+
+    for _ in range(100):
+        if audio.play_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert audio.play_started.is_set()
+    assert engine.sessions["s-cw"].state == SessionState.SPEAKING
+
+    # Manual interrupt mid-speech: cuts speaker immediately, does NOT mute/park, enters LISTENING
+    res = engine.interrupt_speaking()
+    assert res["interrupted"] is True
+    assert res["session_id"] == "s-cw"
+    assert engine.muted is False
+
+    for _ in range(100):
+        if audio.record_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert audio.record_started.is_set()
+    assert audio.play_interrupted == 1
+    assert engine.sessions["s-cw"].state == SessionState.LISTENING
+    assert engine.sessions["s-cw"].interrupted_say == (
+        "This is a long spoken explanation that the user wants to interrupt."
+    )
+
+    # Release recording and confirm the turn finishes with the user's interrupting transcript
+    audio.block_record = False
+    resp = await asyncio.wait_for(task, timeout=3.0)
+    assert resp.status == "ok"
+    assert resp.transcript == "new question right now"
+    assert engine.muted is False
+
+    # Verify shutdown closes audio manager and azure provider cleanly
+    audio_closed = {"flag": False}
+    azure_closed = {"flag": False}
+    audio.close = lambda: audio_closed.__setitem__("flag", True)  # type: ignore[attr-defined]
+
+    async def _aclose() -> None:
+        azure_closed["flag"] = True
+
+    azure.aclose = _aclose  # type: ignore[attr-defined]
+    await engine.shutdown()
+    assert audio_closed["flag"] is True
+    assert azure_closed["flag"] is True
+
+
+@pytest.mark.asyncio
+async def test_standby_upgrade_via_start_voice_and_pin_assigns_distinct_voices_from_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+    )
+
+    pipe_1 = r"\\.\pipe\LOCAL\cc-msg-11111111111111111111111111111111"
+    pipe_2 = r"\\.\pipe\LOCAL\cc-msg-22222222222222222222222222222222"
+    pipe_3 = r"\\.\pipe\LOCAL\cc-msg-33333333333333333333333333333333"
+
+    s1 = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-a",
+            cwd=r"C:\Personal\RepoA",
+            enrolled_voice=False,
+            messaging_socket=pipe_1,
+            messaging_token="tok-1",
+        )
+    )
+    s2 = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-b",
+            cwd=r"C:\Personal\RepoB",
+            enrolled_voice=False,
+            messaging_socket=pipe_2,
+            messaging_token="tok-2",
+        )
+    )
+    s3 = engine.register_session(
+        RegisterSessionRequest(
+            session_id="standby-c",
+            cwd=r"C:\Personal\RepoC",
+            enrolled_voice=False,
+            messaging_socket=pipe_3,
+            messaging_token="tok-3",
+        )
+    )
+    # While still standby, all sessions tentatively see pool[0] because none are enrolled yet
+    pool = cfg.hub.voice_pool
+    assert s1.voice_name == pool[0]
+    assert s2.voice_name == pool[0]
+    assert s3.voice_name == pool[0]
+
+    monkeypatch.setattr(sm_mod, "_inject_claude_pipe_message", lambda p, t, pr: None)
+
+    # Upgrade standby-a via start_voice_in_session -> gets pool[0]
+    res1 = await engine.start_voice_in_session(StartVoiceRequest(workspace_path=r"C:\Personal\RepoA"))
+    assert res1["started"] is True
+    assert s1.enrolled_voice is True
+    assert s1.voice_name == pool[0] == "zh-CN-XiaoxiaoMultilingualNeural"
+
+    # Upgrade standby-b via start_voice_in_session -> gets pool[1], never duplicating pool[0]
+    res2 = await engine.start_voice_in_session(StartVoiceRequest(workspace_path=r"C:\Personal\RepoB"))
+    assert res2["started"] is True
+    assert s2.enrolled_voice is True
+    assert s2.voice_name == pool[1] == "zh-CN-XiaoshuangMultilingualNeural"
+    assert s2.voice_name != s1.voice_name
+
+    # Upgrade standby-c via pin_session(session_id) -> gets pool[2], distinct from both s1 and s2
+    pinned = engine.pin_session("standby-c")
+    assert pinned is s3
+    assert s3.enrolled_voice is True
+    assert s3.voice_name == pool[2]
+    assert len({s1.voice_name, s2.voice_name, s3.voice_name}) == 3
+
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_speaking_during_synthesis_skips_playback_and_is_noop_in_listening_and_busy() -> None:
+    cfg = _make_config()
+    release_record = threading.Event()
+
+    class _ControllableRecordAudio(FakeAudioManager):
+        def record_utterance(
+            self,
+            stop_event: threading.Event,
+            cfg: AudioSettings,
+        ) -> tuple[bytes | None, str]:
+            _ = cfg
+            self.record_calls += 1
+            self.record_started.set()
+            while not release_record.is_set():
+                if stop_event.is_set():
+                    self.record_interrupted += 1
+                    return None, "interrupted"
+                time.sleep(0.01)
+            if stop_event.is_set():
+                self.record_interrupted += 1
+                return None, "interrupted"
+            return self.record_result
+
+    audio = _ControllableRecordAudio()
+    synth_entered = asyncio.Event()
+    release_synth = asyncio.Event()
+
+    class _SlowSynthSpeechProvider(FakeSpeechProvider):
+        async def synthesize_wav(self, text: str, voice: str | None = None) -> bytes:
+            self.synthesized.append((text, voice))
+            synth_entered.set()
+            await release_synth.wait()
+            return generate_chime_wav(freq_hz=440.0, duration_ms=30)
+
+    azure = _SlowSynthSpeechProvider(transcripts=["spoke after synth interrupt"])
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=azure,
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=audio,
+    )
+    engine.register_session(RegisterSessionRequest(session_id="s-cw", cwd=r"C:\Personal\CodeWhisper"))
+    engine.pin_session("s-cw")
+
+    task = asyncio.create_task(
+        engine.converse(
+            ConverseRequest(
+                session_id="s-cw",
+                cwd=r"C:\Personal\CodeWhisper",
+                say="Long message interrupted while synthesizing.",
+                expect_reply=True,
+                max_wait_sec=10.0,
+            )
+        )
+    )
+
+    await asyncio.wait_for(synth_entered.wait(), timeout=1.0)
+    assert engine.sessions["s-cw"].state == SessionState.SPEAKING
+    assert audio.play_calls == 0
+
+    # Interrupt arrives while TTS synthesis is still in-flight (before playback starts)
+    res_synth_int = engine.interrupt_speaking("s-cw")
+    assert res_synth_int["interrupted"] is True
+    assert res_synth_int["session_id"] == "s-cw"
+    assert engine.muted is False
+
+    # Let synthesis return -> playback MUST be skipped and session jumps straight into LISTENING
+    release_synth.set()
+    for _ in range(100):
+        if audio.record_started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert audio.record_started.is_set()
+    assert audio.play_calls == 0
+    assert engine.sessions["s-cw"].state == SessionState.LISTENING
+    assert engine.sessions["s-cw"].interrupted_say == "Long message interrupted while synthesizing."
+
+    # interrupt_speaking() during LISTENING must be a no-op (must NOT abort recording or mute)
+    res_listening = engine.interrupt_speaking("s-cw")
+    assert res_listening["interrupted"] is False
+    assert res_listening["reason"] == "not_speaking"
+    assert audio.record_interrupted == 0
+    assert engine.sessions["s-cw"].state == SessionState.LISTENING
+
+    # Finish turn -> session transitions to BUSY
+    release_record.set()
+    resp = await asyncio.wait_for(task, timeout=2.0)
+    assert resp.status == "ok"
+    assert resp.transcript == "spoke after synth interrupt"
+    assert engine.sessions["s-cw"].state == SessionState.BUSY
+
+    # interrupt_speaking() during BUSY must also be a no-op
+    res_busy = engine.interrupt_speaking("s-cw")
+    assert res_busy["interrupted"] is False
+    assert res_busy["reason"] == "not_speaking"
+    assert engine.sessions["s-cw"].state == SessionState.BUSY
+
+    await engine.shutdown()
+
+

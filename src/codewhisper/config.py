@@ -22,14 +22,14 @@ DEFAULT_CONFIG_PATH = DEFAULT_DATA_DIR / "config.json"
 DEFAULT_HUB_INFO_PATH = DEFAULT_DATA_DIR / "hub.json"
 DEFAULT_HUB_TOKEN_PATH = DEFAULT_DATA_DIR / "hub.token"
 
-# Curated multi-window Neural TTS voices (bilingual-friendly multilingual & crisp voices)
+# Curated multi-window Neural TTS voices (sweet female multilingual & bilingual-friendly voices)
 DEFAULT_VOICE_POOL: list[str] = [
-    "en-US-AndrewMultilingualNeural",
+    "zh-CN-XiaoxiaoMultilingualNeural",
+    "zh-CN-XiaoshuangMultilingualNeural",
     "en-US-AvaMultilingualNeural",
-    "en-US-BrianMultilingualNeural",
+    "en-US-JennyMultilingualNeural",
+    "zh-CN-XiaoyouMultilingualNeural",
     "en-US-EmmaMultilingualNeural",
-    "zh-CN-XiaoxiaoNeural",
-    "zh-CN-YunxiNeural",
 ]
 
 
@@ -40,8 +40,11 @@ class AzureSpeechSettings(BaseModel):
     subscription_id: str = ""
     azure_config_dir: str = ""
     sku: str = "F0"
-    default_voice: str = "en-US-AndrewMultilingualNeural"
+    default_voice: str = "zh-CN-XiaoxiaoMultilingualNeural"
     coach_voice: str = "en-US-AvaMultilingualNeural"
+    voice_style: str = "cheerful"
+    speech_rate: str = "+8%"
+    use_fast_rest: bool = True
     bilingual_languages: list[str] = Field(default_factory=lambda: ["zh-CN", "en-US"])
     sts_refresh_sec: int = 480
 
@@ -51,11 +54,13 @@ class AudioSettings(BaseModel):
     channels: int = 1
     chunk_ms: int = 30
     vad_energy_threshold: float = 0.012
-    silence_timeout_sec: float = 1.35
-    no_speech_timeout_sec: float = 12.0
+    silence_timeout_sec: float = 0.85
+    no_speech_timeout_sec: float = 9.0
     max_utterance_sec: float = 30.0
     pre_roll_ms: int = 300
     play_chimes: bool = True
+    persistent_mic: bool = True
+    persistent_mic_idle_sec: float = 45.0
     barge_in_enabled: bool = True
     barge_in_mode: Literal["auto", "always", "off"] = "auto"
     barge_in_energy_threshold: float = 0.025

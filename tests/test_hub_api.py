@@ -784,3 +784,89 @@ def test_control_start_voice_empty_workspace_rejected_and_token_control_chars_bl
     assert engine._runtimes["standby-bad-tok"].messaging_socket is None
     assert engine._runtimes["standby-bad-tok"].messaging_token is None
 
+
+def test_control_interrupt_endpoint_auth_and_speaking_transition() -> None:
+    import threading
+    import time
+
+    token = "tok-interrupt-api"
+    client, engine, _flag = _make_client(token=token)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # 1. Requires Bearer auth and rejects Origin
+    assert client.post("/control/interrupt").status_code == 401
+    assert client.post("/control/interrupt", headers={**auth, "Origin": "https://evil.example"}).status_code == 403
+
+    # 2. Register session; when idle, returns interrupted=False
+    client.post(
+        "/sessions/register",
+        headers=auth,
+        json={"session_id": "s-int", "cwd": r"C:\Personal\CodeWhisper"},
+    )
+    r_idle = client.post("/control/interrupt", headers=auth, json={"target": "s-int"})
+    assert r_idle.status_code == 200
+    assert r_idle.json() == {"interrupted": False, "session_id": "s-int", "reason": "not_speaking"}
+
+    # 3. While SPEAKING, POST /control/interrupt aborts playback immediately and enters LISTENING without muting
+    play_started = threading.Event()
+    record_started = threading.Event()
+    record_release = threading.Event()
+
+    class _BlockingInterruptAudio:
+        def play_wav_interruptible(self, wav_bytes: bytes, stop_event: threading.Event, chunk_ms: int = 30) -> bool:
+            _ = wav_bytes, chunk_ms
+            play_started.set()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if stop_event.is_set():
+                    return False
+                time.sleep(0.01)
+            return True
+
+        def record_utterance(self, stop_event: threading.Event, cfg: AudioSettings) -> tuple[bytes | None, str]:
+            _ = cfg
+            record_started.set()
+            record_release.wait(timeout=3.0)
+            if stop_event.is_set():
+                return None, "interrupted"
+            return generate_chime_wav(duration_ms=25), "ok"
+
+        def list_devices(self) -> dict[str, Any]:
+            return {"ok": True, "inputs": [], "outputs": []}
+
+    engine._audio = _BlockingInterruptAudio()
+
+    converse_out: dict[str, Any] = {}
+
+    def _run_converse() -> None:
+        resp = client.post(
+            "/converse",
+            headers=auth,
+            json={
+                "session_id": "s-int",
+                "cwd": r"C:\Personal\CodeWhisper",
+                "say": "Speaking a long update.",
+                "expect_reply": True,
+            },
+        )
+        converse_out["status_code"] = resp.status_code
+        converse_out["body"] = resp.json()
+
+    worker = threading.Thread(target=_run_converse, daemon=True)
+    worker.start()
+
+    assert play_started.wait(timeout=2.0)
+    r_int = client.post("/control/interrupt", headers=auth)
+    assert r_int.status_code == 200
+    assert r_int.json()["interrupted"] is True
+    assert r_int.json()["session_id"] == "s-int"
+    assert engine.muted is False
+
+    assert record_started.wait(timeout=2.0)
+    record_release.set()
+    worker.join(timeout=3.0)
+    assert converse_out["status_code"] == 200
+    assert converse_out["body"]["status"] == "ok"
+    assert converse_out["body"]["transcript"] == "ship it"
+
+

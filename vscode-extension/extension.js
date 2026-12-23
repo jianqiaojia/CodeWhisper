@@ -5,7 +5,7 @@
  *
  * UI footprint:
  * - Single dynamic mic/pause icon on Claude Code editor panel (`editor/title`)
- *   and sidebar (`view/title`) title bars, plus `Ctrl+Alt+V`.
+ *   and sidebar (`view/title`) title bars, plus `Alt+Q`.
  * - Single active-only right Status Bar item (hidden whenever idle or Hub is offline).
  *
  * Focus & Follow-Focus:
@@ -337,6 +337,12 @@ class CompanionController {
       }
       await this.client.postMute(false);
       await this.pushFocusNow();
+      await this.refreshStatus();
+      return;
+    }
+
+    if (decision.action === "interrupt") {
+      await this.client.postInterrupt(decision.target);
       await this.refreshStatus();
       return;
     }

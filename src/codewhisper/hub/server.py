@@ -36,6 +36,7 @@ from codewhisper.models import (
     ConverseRequest,
     ConverseResponse,
     HubStatusResponse,
+    InterruptControlRequest,
     NotificationHookRequest,
     RegisterSessionRequest,
     SessionInfo,
@@ -280,6 +281,10 @@ def create_app(
         target_muted = req.muted if req is not None else None
         new_state = engine.toggle_mute(target_muted)
         return {"muted": new_state}
+
+    @app.post("/control/interrupt")
+    async def control_interrupt(req: InterruptControlRequest | None = None) -> dict[str, Any]:
+        return engine.interrupt_speaking(req.target if req is not None else None)
 
     @app.post("/control/focus")
     async def control_focus(req: FocusControlRequest) -> dict[str, Any]:

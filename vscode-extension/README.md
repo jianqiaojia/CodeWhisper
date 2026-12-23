@@ -14,7 +14,7 @@ Ultra-minimal, zero-dependency VS Code companion extension for CodeWhisper V2.
 
 | Action | Shortcut | Behavior |
 | --- | --- | --- |
-| Toggle Voice (`codewhisper.toggleVoice`) | `Alt+Q` | Pauses active voice (up to 180s), resumes paused voice, pulls focus to a parked session in this workspace, or starts `/voice` in one click via Hub (falling back to a prefilled Claude panel). |
+| Toggle Voice (`codewhisper.toggleVoice`) | `Alt+Q` | Interrupts active playback and switches straight to listening (`POST /control/interrupt`) while Claude is speaking, pauses active voice (up to 180s) while listening/busy, resumes paused voice, pulls focus to a parked session in this workspace, or starts `/voice` in one click via Hub (falling back to a prefilled Claude panel). |
 
 ## Offline Packaging
 
@@ -27,7 +27,7 @@ python scripts/package_vsix.py
 The built archive is written to `dist/codewhisper-voice-<version>.vsix` and can be installed locally with:
 
 ```bash
-code --install-extension dist/codewhisper-voice-0.2.1.vsix --force
+code --install-extension dist/codewhisper-voice-0.2.2.vsix --force
 ```
 
 ## Tests

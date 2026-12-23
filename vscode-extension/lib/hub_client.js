@@ -221,6 +221,10 @@ class HubClient {
     return this.request("POST", "/control/mute", { muted: Boolean(muted) });
   }
 
+  async postInterrupt(target) {
+    return this.request("POST", "/control/interrupt", target ? { target: String(target) } : {});
+  }
+
   async postFocus(target) {
     return this.request("POST", "/control/focus", { target: String(target) });
   }

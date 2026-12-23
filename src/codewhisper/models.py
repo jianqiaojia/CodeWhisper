@@ -66,6 +66,10 @@ class StartVoiceRequest(BaseModel):
     prompt: str = "/voice"
 
 
+class InterruptControlRequest(BaseModel):
+    target: str | None = None
+
+
 class SessionInfo(BaseModel):
     session_id: str
     cwd: str

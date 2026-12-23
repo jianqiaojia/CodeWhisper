@@ -51,7 +51,19 @@ logger = logging.getLogger(__name__)
 _EDGE_PUNCT_RE = re.compile(r"^[\s.,!?;:。，！？；：\"'‘’“”()（）]+|[\s.,!?;:。，！？；：\"'‘’“”()（）]+$")
 _SWITCH_CMD_RE = re.compile(r"^(?:switch\s+to|切换到|切到)\s*(.+)$", re.IGNORECASE)
 
-_EXIT_PHRASES = frozenset({"exit voice", "stop voice", "退出语音", "关闭语音"})
+_EXIT_PHRASES = frozenset({
+    "exit voice",
+    "stop voice",
+    "close voice",
+    "close voice mode",
+    "quit voice",
+    "end voice",
+    "turn off voice",
+    "退出语音",
+    "关闭语音",
+    "结束语音",
+    "挂断",
+})
 _PAUSE_PHRASES = frozenset({"pause voice", "暂停语音", "静音"})
 _REPEAT_PHRASES = frozenset({"repeat", "say that again", "刚才说到哪了", "再说一遍"})
 
@@ -373,6 +385,17 @@ class VoiceHubEngine:
             await asyncio.gather(*chime_tasks, return_exceptions=True)
         self._chime_tasks.clear()
 
+        if hasattr(self._audio, "close"):
+            try:
+                self._audio.close()
+            except Exception as exc:
+                logger.debug("Ignoring error closing AudioDeviceManager: %s", exc)
+        if hasattr(self._azure_provider, "aclose"):
+            try:
+                await self._azure_provider.aclose()
+            except Exception as exc:
+                logger.debug("Ignoring error closing AzureSpeechProvider: %s", exc)
+
     def add_status_listener(self, listener: Callable[[HubStatusResponse], None]) -> None:
         """Register a listener invoked on the asyncio thread with an immutable HubStatusResponse."""
         if listener not in self._status_listeners:
@@ -403,9 +426,13 @@ class VoiceHubEngine:
     # Session registration, labeling & compliance
     # ------------------------------------------------------------------
 
-    def _assign_voice(self) -> str:
+    def _assign_voice(self, exclude_session_id: str | None = None) -> str:
         pool = self.config.hub.voice_pool or [self.config.azure.default_voice]
-        used = {s.voice_name for s in self.sessions.values()}
+        used = {
+            s.voice_name
+            for s in self.sessions.values()
+            if s.enrolled_voice and s.session_id != exclude_session_id
+        }
         for candidate in pool:
             if candidate not in used:
                 return candidate
@@ -482,6 +509,8 @@ class VoiceHubEngine:
             if rt is not None:
                 self._update_runtime_messaging(rt, req.messaging_socket, req.messaging_token)
             if not was_enrolled and existing.enrolled_voice:
+                # Reassign voice from the enrolled pool so standby sessions never steal pool[0].
+                existing.voice_name = self._assign_voice(exclude_session_id=existing.session_id)
                 if rt is not None and rt.tab_index == 0:
                     next_idx = self._workspace_counters.get(ws_key, 0) + 1
                     self._workspace_counters[ws_key] = next_idx
@@ -1223,6 +1252,7 @@ class VoiceHubEngine:
         old_id = self.active_session_id
         if not target.enrolled_voice:
             target.enrolled_voice = True
+            target.voice_name = self._assign_voice(exclude_session_id=target.session_id)
             rt = self._runtimes.get(target.session_id)
             if rt is not None and rt.tab_index == 0:
                 ws_key = target.workspace_name.lower()
@@ -1244,6 +1274,49 @@ class VoiceHubEngine:
 
         self._notify_change()
         return target
+
+    def interrupt_speaking(self, target: str | None = None) -> dict[str, Any]:
+        """Abort active SPEAKING playback immediately (<30ms) and jump straight into LISTENING.
+
+        Unlike `toggle_mute(True)`, this does NOT mute or park the session — it acts as a
+        deterministic manual barge-in trigger (e.g. `Alt+Q` on open speakers).
+        """
+        sess: SessionInfo | None = None
+        if target and target.strip():
+            sess = self._find_session_by_identifier(target.strip())
+        else:
+            if self.active_session_id:
+                candidate = self.sessions.get(self.active_session_id)
+                if candidate is not None and candidate.state == SessionState.SPEAKING:
+                    sess = candidate
+            if sess is None:
+                for candidate in self.sessions.values():
+                    if candidate.enrolled_voice and candidate.state == SessionState.SPEAKING:
+                        sess = candidate
+                        break
+            if sess is None and self.active_session_id:
+                sess = self.sessions.get(self.active_session_id)
+
+        if sess is not None and sess.state == SessionState.SPEAKING:
+            rt = self._runtimes.get(sess.session_id)
+            if rt is not None:
+                rt.cancel_reason = "barge_in"
+                if rt.current_say:
+                    sess.interrupted_say = rt.current_say
+                if rt.cancel_event is not None:
+                    rt.cancel_event.set()
+                self._notify_change()
+                return {
+                    "interrupted": True,
+                    "session_id": sess.session_id,
+                    "state": sess.state.value,
+                }
+
+        return {
+            "interrupted": False,
+            "session_id": sess.session_id if sess is not None else None,
+            "reason": "not_speaking",
+        }
 
     def toggle_mute(self, muted: bool | None = None) -> bool:
         """Toggle or explicitly set Hub mute/pause state, parking active audio sessions."""
@@ -1513,6 +1586,7 @@ class VoiceHubEngine:
             candidate.enrolled_voice = True
             candidate.last_seen_ts = time.time()
             if not was_enrolled:
+                candidate.voice_name = self._assign_voice(exclude_session_id=candidate.session_id)
                 if rt.tab_index == 0:
                     ws_key = candidate.workspace_name.lower()
                     next_idx = self._workspace_counters.get(ws_key, 0) + 1
@@ -1697,6 +1771,7 @@ class VoiceHubEngine:
 
             if not session.enrolled_voice:
                 session.enrolled_voice = True
+                session.voice_name = self._assign_voice(exclude_session_id=session.session_id)
                 if rt.tab_index == 0:
                     ws_key = session.workspace_name.lower()
                     next_idx = self._workspace_counters.get(ws_key, 0) + 1
@@ -1944,7 +2019,19 @@ class VoiceHubEngine:
                         if _is_superseded():
                             rt.cancel_event = None
                             return _superseded_response(pending_say)
-                        if stop_event.is_set() or self._is_turn_paused(session.session_id):
+
+                        manual_barge_in = (
+                            rt.cancel_reason == "barge_in"
+                            and not self._is_turn_paused(session.session_id)
+                        )
+                        if manual_barge_in:
+                            rt.cancel_event = None
+                            rt.cancel_reason = ""
+                            rt.current_say = ""
+                            already_spoke = True
+                            session.interrupted_say = pending_say
+                            rt.last_spoken_turn_ts = time.monotonic()
+                        elif stop_event.is_set() or self._is_turn_paused(session.session_id):
                             rt.cancel_event = None
                             rt.current_say = ""
                             session.interrupted_say = pending_say
@@ -1978,21 +2065,63 @@ class VoiceHubEngine:
                             self._notify_change()
                             continue
 
-                        playback_warning = ""
-                        use_barge_in = (
-                            req.expect_reply
-                            and req.test_audio_wav_b64 is None
-                            and self.config.audio.barge_in_enabled
-                            and self.config.audio.barge_in_mode != "off"
-                            and hasattr(self._audio, "play_wav_with_barge_in")
-                        )
-                        if req.test_audio_wav_b64 is not None:
-                            # Synthetic test-audio mode: skip physical speaker output if no output device exists
-                            devices = self._audio.list_devices()
-                            if not devices.get("outputs"):
-                                completed = True
-                                rt.cancel_event = None
-                                playback_warning = "Skipped physical playback (no active audio output device in headless/disconnected RDP session)."
+                        if not manual_barge_in:
+                            playback_warning = ""
+                            use_barge_in = (
+                                req.expect_reply
+                                and req.test_audio_wav_b64 is None
+                                and self.config.audio.barge_in_enabled
+                                and self.config.audio.barge_in_mode != "off"
+                                and hasattr(self._audio, "play_wav_with_barge_in")
+                            )
+                            if req.test_audio_wav_b64 is not None:
+                                # Synthetic test-audio mode: skip physical speaker output if no output device exists
+                                devices = self._audio.list_devices()
+                                if not devices.get("outputs"):
+                                    completed = True
+                                    rt.cancel_event = None
+                                    playback_warning = "Skipped physical playback (no active audio output device in headless/disconnected RDP session)."
+                                else:
+                                    try:
+                                        completed = await asyncio.to_thread(
+                                            self._audio.play_wav_interruptible,
+                                            wav_bytes,
+                                            stop_event,
+                                            self.config.audio.chunk_ms,
+                                        )
+                                    except Exception as exc:
+                                        completed = True
+                                        playback_warning = f"Audio playback skipped (no active speaker): {exc}"
+                                    finally:
+                                        rt.cancel_event = None
+                            elif use_barge_in:
+                                try:
+                                    completed, barged_wav = await asyncio.to_thread(
+                                        self._audio.play_wav_with_barge_in,
+                                        wav_bytes,
+                                        stop_event,
+                                        self.config.audio,
+                                    )
+                                except Exception as exc:
+                                    rt.cancel_event = None
+                                    rt.current_say = ""
+                                    if _is_ended():
+                                        return _ended_response()
+                                    if _is_superseded():
+                                        return _superseded_response(pending_say)
+                                    session.state = SessionState.IDLE
+                                    self._notify_change()
+                                    return ConverseResponse(
+                                        status="error",
+                                        active_session_id=self.active_session_id,
+                                        active_label=session.label,
+                                        provider_used=provider_used,
+                                        compliance_note=decision.reason,
+                                        spoken_text=pending_say,
+                                        hint=f"Audio playback error (if on Dev Box RDP, ensure Remote Audio redirection is enabled and reconnect RDP): {exc}",
+                                    )
+                                finally:
+                                    rt.cancel_event = None
                             else:
                                 try:
                                     completed = await asyncio.to_thread(
@@ -2002,123 +2131,94 @@ class VoiceHubEngine:
                                         self.config.audio.chunk_ms,
                                     )
                                 except Exception as exc:
-                                    completed = True
-                                    playback_warning = f"Audio playback skipped (no active speaker): {exc}"
-                                finally:
                                     rt.cancel_event = None
-                        elif use_barge_in:
-                            try:
-                                completed, barged_wav = await asyncio.to_thread(
-                                    self._audio.play_wav_with_barge_in,
-                                    wav_bytes,
-                                    stop_event,
-                                    self.config.audio,
-                                )
-                            except Exception as exc:
-                                rt.cancel_event = None
-                                rt.current_say = ""
-                                if _is_ended():
-                                    return _ended_response()
-                                if _is_superseded():
-                                    return _superseded_response(pending_say)
-                                session.state = SessionState.IDLE
-                                self._notify_change()
-                                return ConverseResponse(
-                                    status="error",
-                                    active_session_id=self.active_session_id,
-                                    active_label=session.label,
-                                    provider_used=provider_used,
-                                    compliance_note=decision.reason,
-                                    spoken_text=pending_say,
-                                    hint=f"Audio playback error (if on Dev Box RDP, ensure Remote Audio redirection is enabled and reconnect RDP): {exc}",
-                                )
-                            finally:
-                                rt.cancel_event = None
-                        else:
-                            try:
-                                completed = await asyncio.to_thread(
-                                    self._audio.play_wav_interruptible,
-                                    wav_bytes,
-                                    stop_event,
-                                    self.config.audio.chunk_ms,
-                                )
-                            except Exception as exc:
-                                rt.cancel_event = None
-                                rt.current_say = ""
-                                if _is_ended():
-                                    return _ended_response()
-                                if _is_superseded():
-                                    return _superseded_response(pending_say)
-                                session.state = SessionState.IDLE
-                                self._notify_change()
-                                return ConverseResponse(
-                                    status="error",
-                                    active_session_id=self.active_session_id,
-                                    active_label=session.label,
-                                    provider_used=provider_used,
-                                    compliance_note=decision.reason,
-                                    spoken_text=pending_say,
-                                    hint=f"Audio playback error (if on Dev Box RDP, ensure Remote Audio redirection is enabled and reconnect RDP): {exc}",
-                                )
-                            finally:
-                                rt.cancel_event = None
-                        if playback_warning:
-                            logger.warning("%s", playback_warning)
-
-                        if _is_ended():
-                            return _ended_response()
-                        if _is_superseded():
-                            return _superseded_response(pending_say)
-
-                        if (
-                            barged_wav is not None
-                            and not stop_event.is_set()
-                            and not self._is_turn_paused(session.session_id)
-                        ):
-                            # User spoke over TTS via headphone full-duplex barge-in:
-                            # skip record_utterance() and send captured WAV straight to STT.
-                            already_spoke = True
-                            session.interrupted_say = None
-                            rt.current_say = ""
-                            rt.last_spoken_turn_ts = time.monotonic()
-                        elif not completed or stop_event.is_set() or self._is_turn_paused(session.session_id):
-                            barged_wav = None
-                            rt.current_say = ""
-                            session.interrupted_say = pending_say
-                            tts_interrupted_in_turn = True
-                            tts_interrupted_by_mute = self.muted or rt.cancel_reason == "muted"
-                            if not req.expect_reply:
-                                if self.muted:
+                                    rt.current_say = ""
+                                    if _is_ended():
+                                        return _ended_response()
+                                    if _is_superseded():
+                                        return _superseded_response(pending_say)
                                     session.state = SessionState.IDLE
                                     self._notify_change()
                                     return ConverseResponse(
-                                        status="muted",
+                                        status="error",
+                                        active_session_id=self.active_session_id,
+                                        active_label=session.label,
+                                        provider_used=provider_used,
+                                        compliance_note=decision.reason,
+                                        spoken_text=pending_say,
+                                        hint=f"Audio playback error (if on Dev Box RDP, ensure Remote Audio redirection is enabled and reconnect RDP): {exc}",
+                                    )
+                                finally:
+                                    rt.cancel_event = None
+                            if playback_warning:
+                                logger.warning("%s", playback_warning)
+
+                            if _is_ended():
+                                return _ended_response()
+                            if _is_superseded():
+                                return _superseded_response(pending_say)
+
+                            if (
+                                rt.cancel_reason == "barge_in"
+                                and not self._is_turn_paused(session.session_id)
+                            ):
+                                # Manual interrupt mid-speech (`POST /control/interrupt`):
+                                # cut speaker immediately and fall straight into LISTENING without parking.
+                                barged_wav = None
+                                rt.cancel_reason = ""
+                                rt.current_say = ""
+                                already_spoke = True
+                                session.interrupted_say = pending_say
+                                rt.last_spoken_turn_ts = time.monotonic()
+                            elif (
+                                barged_wav is not None
+                                and not stop_event.is_set()
+                                and not self._is_turn_paused(session.session_id)
+                            ):
+                                # User spoke over TTS via headphone full-duplex barge-in:
+                                # skip record_utterance() and send captured WAV straight to STT.
+                                already_spoke = True
+                                session.interrupted_say = None
+                                rt.current_say = ""
+                                rt.last_spoken_turn_ts = time.monotonic()
+                            elif not completed or stop_event.is_set() or self._is_turn_paused(session.session_id):
+                                barged_wav = None
+                                rt.current_say = ""
+                                session.interrupted_say = pending_say
+                                tts_interrupted_in_turn = True
+                                tts_interrupted_by_mute = self.muted or rt.cancel_reason == "muted"
+                                if not req.expect_reply:
+                                    if self.muted:
+                                        session.state = SessionState.IDLE
+                                        self._notify_change()
+                                        return ConverseResponse(
+                                            status="muted",
+                                            active_session_id=self.active_session_id,
+                                            active_label=self._label_for(self.active_session_id),
+                                            provider_used=provider_used,
+                                            compliance_note=decision.reason,
+                                            spoken_text=pending_say,
+                                            hint="Playback interrupted because Hub was muted.",
+                                        )
+                                    session.state = SessionState.IDLE
+                                    self._notify_change()
+                                    return ConverseResponse(
+                                        status="paused",
                                         active_session_id=self.active_session_id,
                                         active_label=self._label_for(self.active_session_id),
                                         provider_used=provider_used,
                                         compliance_note=decision.reason,
                                         spoken_text=pending_say,
-                                        hint="Playback interrupted because Hub was muted.",
+                                        hint="Playback interrupted because focus switched.",
                                     )
-                                session.state = SessionState.IDLE
+                                session.state = SessionState.PARKED
                                 self._notify_change()
-                                return ConverseResponse(
-                                    status="paused",
-                                    active_session_id=self.active_session_id,
-                                    active_label=self._label_for(self.active_session_id),
-                                    provider_used=provider_used,
-                                    compliance_note=decision.reason,
-                                    spoken_text=pending_say,
-                                    hint="Playback interrupted because focus switched.",
-                                )
-                            session.state = SessionState.PARKED
-                            self._notify_change()
-                            continue
-                        else:
-                            already_spoke = True
-                            session.interrupted_say = None
-                            rt.current_say = ""
-                            rt.last_spoken_turn_ts = time.monotonic()
+                                continue
+                            else:
+                                already_spoke = True
+                                session.interrupted_say = None
+                                rt.current_say = ""
+                                rt.last_spoken_turn_ts = time.monotonic()
 
                     if not req.expect_reply:
                         session.state = SessionState.IDLE

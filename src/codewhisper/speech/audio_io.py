@@ -131,11 +131,205 @@ class AudioDeviceManager:
         # Single re-entrant I/O lock ensures PortAudio re-init (`_terminate`/`_initialize`)
         # can never execute concurrently with an active InputStream, OutputStream, or device query.
         self._io_lock = threading.RLock()
+        self._mic_lock = threading.Lock()
+        self._persistent_in_stream: Any = None
+        self._persistent_in_rate: int = 0
+        self._persistent_in_channels: int = 0
+        self._persistent_in_block: int = 0
+        self._active_mic_queue: queue.SimpleQueue[tuple[float, bytes]] | None = None
+        self._mic_last_used_ts: float = 0.0
+        self._mic_idle_timer: threading.Timer | None = None
+        self._mic_idle_retry_sec: float = 2.0
+
+    def _cancel_mic_idle_timer_locked(self) -> None:
+        timer = self._mic_idle_timer
+        self._mic_idle_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _on_persistent_input(
+        self,
+        indata: np.ndarray,
+        frames: int,
+        time_info: Any,
+        status: Any,
+    ) -> None:
+        _ = frames, time_info, status
+        q = self._active_mic_queue
+        if q is None:
+            return
+        try:
+            chunk_ts = time.monotonic()
+            chunk = np.ascontiguousarray(indata, dtype="<i2").tobytes()
+            q.put_nowait((chunk_ts, chunk))
+        except Exception:
+            pass
+
+    def _close_persistent_mic_locked(self) -> None:
+        """Close the persistent warm InputStream (caller holds `self._io_lock`)."""
+        with self._mic_lock:
+            self._cancel_mic_idle_timer_locked()
+            self._active_mic_queue = None
+        stream = self._persistent_in_stream
+        self._persistent_in_stream = None
+        self._persistent_in_rate = 0
+        self._persistent_in_channels = 0
+        self._persistent_in_block = 0
+        if stream is not None:
+            self._close_stream_abort(stream)
+
+    def _close_idle_persistent_mic(self) -> None:
+        """Idle timer callback: release the warm mic if no active reader is attached."""
+        current = threading.current_thread()
+        is_timer_cb = isinstance(current, threading.Timer)
+        acquired = self._io_lock.acquire(blocking=False)
+        if not acquired:
+            # _io_lock is temporarily held by a non-mic operation (e.g. playback or device query);
+            # re-arm a short retry timer so idle warm-mic cleanup is never silently abandoned.
+            with self._mic_lock:
+                if is_timer_cb and self._mic_idle_timer is not None and self._mic_idle_timer is not current:
+                    return
+                self._cancel_mic_idle_timer_locked()
+                if self._active_mic_queue is None and self._persistent_in_stream is not None:
+                    delay = max(0.05, float(self._mic_idle_retry_sec))
+                    timer = threading.Timer(delay, self._close_idle_persistent_mic)
+                    timer.daemon = True
+                    self._mic_idle_timer = timer
+                    timer.start()
+            return
+        try:
+            with self._mic_lock:
+                if is_timer_cb and self._mic_idle_timer is not None and self._mic_idle_timer is not current:
+                    return
+                if self._active_mic_queue is not None:
+                    return
+                self._mic_idle_timer = None
+            self._close_persistent_mic_locked()
+        finally:
+            self._io_lock.release()
+
+    def _acquire_mic_queue(
+        self,
+        sample_rate: int,
+        channels: int,
+        blocksize: int,
+        cfg: AudioSettings,
+    ) -> tuple[queue.SimpleQueue[tuple[float, bytes]], Any]:
+        """Return `(audio_q, owned_stream)` for callback-driven mic capture.
+
+        When `cfg.persistent_mic=True`, reuses or opens the warm persistent `InputStream`
+        and returns `owned_stream=None` (so caller detaches rather than tearing down PortAudio).
+        When `cfg.persistent_mic=False`, opens a per-call callback `InputStream` and returns it
+        as `owned_stream` for immediate close on release.
+        """
+        audio_q: queue.SimpleQueue[tuple[float, bytes]] = queue.SimpleQueue()
+        if cfg.persistent_mic:
+            stream = self._persistent_in_stream
+            matches_params = (
+                stream is not None
+                and self._persistent_in_rate == sample_rate
+                and self._persistent_in_channels == channels
+                and self._persistent_in_block == blocksize
+                and bool(getattr(stream, "active", True))
+            )
+            if matches_params:
+                with self._mic_lock:
+                    self._cancel_mic_idle_timer_locked()
+                    self._active_mic_queue = audio_q
+                    self._mic_last_used_ts = time.monotonic()
+                return audio_q, None
+
+            self._close_persistent_mic_locked()
+            new_stream: Any = None
+            try:
+                with self._mic_lock:
+                    self._cancel_mic_idle_timer_locked()
+                    self._active_mic_queue = audio_q
+                    self._mic_last_used_ts = time.monotonic()
+                new_stream = sd.InputStream(
+                    samplerate=sample_rate,
+                    channels=channels,
+                    dtype="int16",
+                    blocksize=blocksize,
+                    latency="low",
+                    callback=self._on_persistent_input,
+                )
+                new_stream.start()
+                self._persistent_in_stream = new_stream
+                self._persistent_in_rate = sample_rate
+                self._persistent_in_channels = channels
+                self._persistent_in_block = blocksize
+                return audio_q, None
+            except Exception:
+                with self._mic_lock:
+                    if self._active_mic_queue is audio_q:
+                        self._active_mic_queue = None
+                self._close_stream_abort(new_stream)
+                raise
+
+        def _on_input(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+            _ = frames, time_info, status
+            try:
+                chunk_ts = time.monotonic()
+                chunk = np.ascontiguousarray(indata, dtype="<i2").tobytes()
+                audio_q.put_nowait((chunk_ts, chunk))
+            except Exception:
+                pass
+
+        in_stream: Any = None
+        try:
+            in_stream = sd.InputStream(
+                samplerate=sample_rate,
+                channels=channels,
+                dtype="int16",
+                blocksize=blocksize,
+                latency="low",
+                callback=_on_input,
+            )
+            in_stream.start()
+            return audio_q, in_stream
+        except Exception:
+            self._close_stream_abort(in_stream)
+            raise
+
+    def _release_mic_queue(
+        self,
+        audio_q: queue.SimpleQueue[tuple[float, bytes]] | None,
+        owned_stream: Any,
+        idle_sec: float,
+    ) -> None:
+        """Detach active queue subscriber; abort per-call stream or arm idle timer for warm mic."""
+        with self._mic_lock:
+            if audio_q is None or self._active_mic_queue is audio_q:
+                self._active_mic_queue = None
+            self._mic_last_used_ts = time.monotonic()
+            if owned_stream is None and self._persistent_in_stream is not None:
+                self._cancel_mic_idle_timer_locked()
+                delay = max(0.05, float(idle_sec))
+                timer = threading.Timer(delay, self._close_idle_persistent_mic)
+                timer.daemon = True
+                self._mic_idle_timer = timer
+                timer.start()
+        if owned_stream is not None:
+            self._close_stream_abort(owned_stream)
+
+    def close(self) -> None:
+        """Immediately stop and close any persistent warm microphone stream and cancel timers."""
+        with self._io_lock:
+            self._close_persistent_mic_locked()
+
+    def shutdown(self) -> None:
+        """Alias for `close()` used during Voice Hub shutdown."""
+        self.close()
 
     def _reinitialize_portaudio(self) -> None:
         """Re-initialize PortAudio so newly reattached RDP Remote Audio devices are discovered."""
         with self._io_lock:
             logger.warning("Re-initializing PortAudio after audio device error")
+            self._close_persistent_mic_locked()
             try:
                 sd._terminate()
             except Exception as exc:  # pragma: no cover - defensive cleanup
@@ -384,7 +578,7 @@ class AudioDeviceManager:
                 if total_frames == 0:
                     return True, None
 
-                audio_q: queue.SimpleQueue[tuple[float, bytes]] = queue.SimpleQueue()
+                audio_q: queue.SimpleQueue[tuple[float, bytes]] | None = None
                 pre_roll: collections.deque[bytes] = collections.deque(maxlen=pre_roll_chunks)
                 trigger_chunks: list[bytes] = []
                 consecutive_loud = 0
@@ -396,17 +590,9 @@ class AudioDeviceManager:
                 echo_suppressed = False
                 effective_threshold = barge_threshold
 
-                def _on_input(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
-                    _ = frames, time_info, status
-                    try:
-                        chunk_ts = time.monotonic()
-                        chunk = np.ascontiguousarray(indata, dtype="<i2").tobytes()
-                        audio_q.put_nowait((chunk_ts, chunk))
-                    except Exception:
-                        pass
-
                 out_stream: Any = None
-                in_stream: Any = None
+                owned_in_stream: Any = None
+                mic_attached = False
                 try:
                     out_stream = sd.OutputStream(
                         samplerate=sample_rate,
@@ -429,25 +615,24 @@ class AudioDeviceManager:
                     logger.error("Barge-in playback failed after PortAudio re-init: %s", exc)
                     raise
 
-                # Open callback InputStream inside nested try/except so duplex driver quirks
-                # degrade gracefully to output-only playback without failing TTS.
+                # Acquire warm persistent (or per-call) callback InputStream inside nested try/except
+                # so duplex driver quirks degrade gracefully to output-only playback without failing TTS.
                 try:
-                    in_stream = sd.InputStream(
-                        samplerate=in_sample_rate,
-                        channels=in_channels,
-                        dtype="int16",
-                        blocksize=in_chunk_frames,
-                        latency="low",
-                        callback=_on_input,
+                    audio_q, owned_in_stream = self._acquire_mic_queue(
+                        in_sample_rate,
+                        in_channels,
+                        in_chunk_frames,
+                        cfg,
                     )
-                    in_stream.start()
+                    mic_attached = True
                 except Exception as exc:
                     logger.warning(
                         "Barge-in InputStream failed to open (%s); continuing output-only playback",
                         exc,
                     )
-                    self._close_stream_abort(in_stream)
-                    in_stream = None
+                    audio_q = None
+                    owned_in_stream = None
+                    mic_attached = False
 
                 playback_start_ts = time.monotonic()
                 barged_in = False
@@ -455,8 +640,15 @@ class AudioDeviceManager:
                 last_speech_ts = 0.0
                 captured_chunks: list[bytes] = []
 
+                def _detach_mic() -> None:
+                    nonlocal mic_attached, owned_in_stream
+                    if mic_attached:
+                        self._release_mic_queue(audio_q, owned_in_stream, cfg.persistent_mic_idle_sec)
+                        owned_in_stream = None
+                        mic_attached = False
+
                 def _finalize_echo_calibration() -> None:
-                    nonlocal echo_calibrated, echo_suppressed, effective_threshold, in_stream
+                    nonlocal echo_calibrated, echo_suppressed, effective_threshold
                     echo_calibrated = True
                     if not calib_samples:
                         effective_threshold = barge_threshold
@@ -478,15 +670,14 @@ class AudioDeviceManager:
                             median_mic,
                             median_ratio,
                         )
-                        self._close_stream_abort(in_stream)
-                        in_stream = None
+                        _detach_mic()
                     else:
                         effective_threshold = max(barge_threshold, median_mic * 2.5)
 
                 def _drain_pending_input() -> bool:
                     nonlocal consecutive_loud, speech_start_ts, last_speech_ts
                     nonlocal grace_calib_count, echo_calibrated, effective_threshold
-                    if in_stream is None or echo_suppressed:
+                    if not mic_attached or audio_q is None or echo_suppressed:
                         return False
                     while True:
                         try:
@@ -564,8 +755,7 @@ class AudioDeviceManager:
                         if stop_event.is_set():
                             self._close_stream_abort(out_stream)
                             out_stream = None
-                            self._close_stream_abort(in_stream)
-                            in_stream = None
+                            _detach_mic()
                             return False, None
 
                         if _drain_pending_input():
@@ -581,8 +771,7 @@ class AudioDeviceManager:
                         if stop_event.is_set():
                             self._close_stream_abort(out_stream)
                             out_stream = None
-                            self._close_stream_abort(in_stream)
-                            in_stream = None
+                            _detach_mic()
                             return False, None
 
                         if _drain_pending_input():
@@ -593,15 +782,14 @@ class AudioDeviceManager:
                         if stop_event.is_set():
                             self._close_stream_abort(out_stream)
                             out_stream = None
-                            self._close_stream_abort(in_stream)
-                            in_stream = None
+                            _detach_mic()
                             return False, None
-                        # Playback finished normally without barge-in: abort input immediately
-                        # without waiting for slow MME input startup frames.
+                        # Playback finished normally without barge-in: detach mic cleanly
+                        # (keeping warm persistent mic alive when `persistent_mic=True`, or
+                        # aborting per-call stream immediately when `persistent_mic=False`).
                         self._close_stream_clean(out_stream)
                         out_stream = None
-                        self._close_stream_abort(in_stream)
-                        in_stream = None
+                        _detach_mic()
                         return True, None
 
                     # Barge-in triggered: immediately cut TTS speaker playback (<50ms).
@@ -609,11 +797,11 @@ class AudioDeviceManager:
                     out_stream = None
 
                     # Continue capturing the interrupting utterance from the already-open callback queue.
+                    assert audio_q is not None
                     while True:
                         if stop_event.is_set():
                             captured_chunks.clear()
-                            self._close_stream_abort(in_stream)
-                            in_stream = None
+                            _detach_mic()
                             return False, None
 
                         try:
@@ -628,8 +816,7 @@ class AudioDeviceManager:
 
                         if stop_event.is_set():
                             captured_chunks.clear()
-                            self._close_stream_abort(in_stream)
-                            in_stream = None
+                            _detach_mic()
                             return False, None
 
                         now = max(chunk_ts, time.monotonic())
@@ -643,8 +830,7 @@ class AudioDeviceManager:
                         if (now - speech_start_ts) >= cfg.max_utterance_sec:
                             break
 
-                    self._close_stream_abort(in_stream)
-                    in_stream = None
+                    _detach_mic()
 
                     if stop_event.is_set() or not captured_chunks:
                         return False, None
@@ -658,8 +844,7 @@ class AudioDeviceManager:
                     return False, wav_out
 
                 except sd.PortAudioError as exc:
-                    self._close_stream_abort(in_stream)
-                    in_stream = None
+                    _detach_mic()
                     self._close_stream_abort(out_stream)
                     out_stream = None
                     if attempt == 0:
@@ -674,8 +859,8 @@ class AudioDeviceManager:
                 finally:
                     if out_stream is not None:
                         self._close_stream_abort(out_stream)
-                    if in_stream is not None:
-                        self._close_stream_abort(in_stream)
+                    if mic_attached:
+                        _detach_mic()
 
         return False, None
 
@@ -717,50 +902,119 @@ class AudioDeviceManager:
                 last_speech_ts = 0.0
 
                 try:
-                    stream = sd.InputStream(
-                        samplerate=sample_rate,
-                        channels=channels,
-                        dtype="int16",
-                        blocksize=chunk_frames,
-                        latency="low",
-                    )
-                    with stream:
-                        while True:
-                            if stop_event.is_set():
-                                captured_chunks.clear()
-                                pre_roll.clear()
-                                return None, "interrupted"
-
-                            data, _overflowed = stream.read(chunk_frames)
-
-                            if stop_event.is_set():
-                                captured_chunks.clear()
-                                pre_roll.clear()
-                                return None, "interrupted"
-
-                            now = time.monotonic()
-                            frame_bytes = np.ascontiguousarray(data, dtype="<i2").tobytes()
-                            rms = _rms_int16(data)
-
-                            if not speech_started:
-                                pre_roll.append(frame_bytes)
-                                if rms >= cfg.vad_energy_threshold:
-                                    speech_started = True
-                                    speech_start_ts = now
-                                    last_speech_ts = now
-                                    captured_chunks.extend(pre_roll)
+                    if cfg.persistent_mic:
+                        audio_q: queue.SimpleQueue[tuple[float, bytes]] | None = None
+                        owned_stream: Any = None
+                        try:
+                            audio_q, owned_stream = self._acquire_mic_queue(
+                                sample_rate,
+                                channels,
+                                chunk_frames,
+                                cfg,
+                            )
+                            # Reset start_ts after stream acquisition so cold MME startup does
+                            # not eat into `no_speech_timeout_sec`.
+                            start_ts = time.monotonic()
+                            while True:
+                                if stop_event.is_set():
+                                    captured_chunks.clear()
                                     pre_roll.clear()
-                                elif (now - start_ts) >= cfg.no_speech_timeout_sec:
-                                    return None, "silence"
-                            else:
-                                captured_chunks.append(frame_bytes)
-                                if rms >= cfg.vad_energy_threshold:
-                                    last_speech_ts = now
+                                    return None, "interrupted"
 
-                                if (now - last_speech_ts) >= cfg.silence_timeout_sec:
-                                    break
-                                if (now - speech_start_ts) >= cfg.max_utterance_sec:
-                                    break
+                                try:
+                                    chunk_ts, frame_bytes = audio_q.get(timeout=0.03)
+                                except queue.Empty:
+                                    now = time.monotonic()
+                                    if not speech_started:
+                                        if (now - start_ts) >= cfg.no_speech_timeout_sec:
+                                            return None, "silence"
+                                    else:
+                                        if (now - last_speech_ts) >= cfg.silence_timeout_sec:
+                                            break
+                                        if (now - speech_start_ts) >= cfg.max_utterance_sec:
+                                            break
+                                    continue
+
+                                if stop_event.is_set():
+                                    captured_chunks.clear()
+                                    pre_roll.clear()
+                                    return None, "interrupted"
+
+                                now = max(chunk_ts, time.monotonic())
+                                data = np.frombuffer(frame_bytes, dtype="<i2")
+                                rms = _rms_int16(data)
+
+                                if not speech_started:
+                                    pre_roll.append(frame_bytes)
+                                    if rms >= cfg.vad_energy_threshold:
+                                        speech_started = True
+                                        speech_start_ts = chunk_ts
+                                        last_speech_ts = chunk_ts
+                                        captured_chunks.extend(pre_roll)
+                                        pre_roll.clear()
+                                    elif (now - start_ts) >= cfg.no_speech_timeout_sec:
+                                        return None, "silence"
+                                else:
+                                    captured_chunks.append(frame_bytes)
+                                    if rms >= cfg.vad_energy_threshold:
+                                        last_speech_ts = max(last_speech_ts, chunk_ts)
+
+                                    if (now - last_speech_ts) >= cfg.silence_timeout_sec:
+                                        break
+                                    if (now - speech_start_ts) >= cfg.max_utterance_sec:
+                                        break
+                        finally:
+                            if audio_q is not None:
+                                self._release_mic_queue(
+                                    audio_q,
+                                    owned_stream,
+                                    cfg.persistent_mic_idle_sec,
+                                )
+                    else:
+                        stream = sd.InputStream(
+                            samplerate=sample_rate,
+                            channels=channels,
+                            dtype="int16",
+                            blocksize=chunk_frames,
+                            latency="low",
+                        )
+                        with stream:
+                            while True:
+                                if stop_event.is_set():
+                                    captured_chunks.clear()
+                                    pre_roll.clear()
+                                    return None, "interrupted"
+
+                                data, _overflowed = stream.read(chunk_frames)
+
+                                if stop_event.is_set():
+                                    captured_chunks.clear()
+                                    pre_roll.clear()
+                                    return None, "interrupted"
+
+                                now = time.monotonic()
+                                frame_bytes = np.ascontiguousarray(data, dtype="<i2").tobytes()
+                                rms = _rms_int16(data)
+
+                                if not speech_started:
+                                    pre_roll.append(frame_bytes)
+                                    if rms >= cfg.vad_energy_threshold:
+                                        speech_started = True
+                                        speech_start_ts = now
+                                        last_speech_ts = now
+                                        captured_chunks.extend(pre_roll)
+                                        pre_roll.clear()
+                                    elif (now - start_ts) >= cfg.no_speech_timeout_sec:
+                                        return None, "silence"
+                                else:
+                                    captured_chunks.append(frame_bytes)
+                                    if rms >= cfg.vad_energy_threshold:
+                                        last_speech_ts = now
+
+                                    if (now - last_speech_ts) >= cfg.silence_timeout_sec:
+                                        break
+                                    if (now - speech_start_ts) >= cfg.max_utterance_sec:
+                                        break
 
                     if stop_event.is_set():
                         return None, "interrupted"

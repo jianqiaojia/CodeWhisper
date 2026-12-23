@@ -10,12 +10,12 @@
     "stop_dedup_window_sec": 15.0,
     "enable_overlay": true,
     "voice_pool": [
-      "en-US-AndrewMultilingualNeural",
+      "zh-CN-XiaoxiaoMultilingualNeural",
+      "zh-CN-XiaoshuangMultilingualNeural",
       "en-US-AvaMultilingualNeural",
-      "en-US-BrianMultilingualNeural",
-      "en-US-EmmaMultilingualNeural",
-      "zh-CN-XiaoxiaoNeural",
-      "zh-CN-YunxiNeural"
+      "en-US-JennyMultilingualNeural",
+      "zh-CN-XiaoyouMultilingualNeural",
+      "en-US-EmmaMultilingualNeural"
     ]
   },
   "azure": {
@@ -25,8 +25,11 @@
     "subscription_id": "<YOUR_AZURE_SUBSCRIPTION_ID>",
     "azure_config_dir": "<PATH_TO_ISOLATED_PERSONAL_AZURE_CLI_DIR>",
     "sku": "F0",
-    "default_voice": "en-US-AndrewMultilingualNeural",
+    "default_voice": "zh-CN-XiaoxiaoMultilingualNeural",
     "coach_voice": "en-US-AvaMultilingualNeural",
+    "voice_style": "cheerful",
+    "speech_rate": "+8%",
+    "use_fast_rest": true,
     "bilingual_languages": [
       "zh-CN",
       "en-US"
@@ -38,11 +41,13 @@
     "channels": 1,
     "chunk_ms": 30,
     "vad_energy_threshold": 0.012,
-    "silence_timeout_sec": 1.35,
-    "no_speech_timeout_sec": 12.0,
+    "silence_timeout_sec": 0.85,
+    "no_speech_timeout_sec": 9.0,
     "max_utterance_sec": 30.0,
     "pre_roll_ms": 300,
     "play_chimes": true,
+    "persistent_mic": true,
+    "persistent_mic_idle_sec": 45.0,
     "barge_in_enabled": true,
     "barge_in_mode": "auto",
     "barge_in_energy_threshold": 0.025,

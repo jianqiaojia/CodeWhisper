@@ -400,7 +400,7 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
       voicePaused: false,
       showStatusBar: true,
       statusBarText: "$(unmute) Speaking",
-      statusBarTooltip: "CodeWhisper: Speaking — click or press Ctrl+Alt+V to pause",
+      statusBarTooltip: "CodeWhisper: Speaking — click or press Alt+Q to interrupt and speak",
       session,
     };
   }
@@ -411,17 +411,17 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
       voicePaused: false,
       showStatusBar: true,
       statusBarText: "$(mic) Listening",
-      statusBarTooltip: "CodeWhisper: Listening — click or press Ctrl+Alt+V to pause",
+      statusBarTooltip: "CodeWhisper: Listening — click or press Alt+Q to pause",
       session,
     };
   }
 
   if (state === "parked" || isHubPaused) {
-    let tooltip = "CodeWhisper: Voice paused — click or press Ctrl+Alt+V to resume";
+    let tooltip = "CodeWhisper: Voice paused — click or press Alt+Q to resume";
     if (status.muted) {
-      tooltip = "CodeWhisper: Voice paused (muted) — click or press Ctrl+Alt+V to resume";
+      tooltip = "CodeWhisper: Voice paused (muted) — click or press Alt+Q to resume";
     } else if (status.paused_hidden_claude) {
-      tooltip = "CodeWhisper: Voice paused (Claude tab hidden) — click or press Ctrl+Alt+V";
+      tooltip = "CodeWhisper: Voice paused (Claude tab hidden) — click or press Alt+Q";
     } else if (status.paused_non_vscode) {
       tooltip = "CodeWhisper: Voice paused (VS Code unfocused)";
     } else if (!isActiveOnHub) {
@@ -443,7 +443,7 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
       voicePaused: false,
       showStatusBar: true,
       statusBarText: "$(sync~spin) Voice Busy",
-      statusBarTooltip: "CodeWhisper: Claude is working — click or press Ctrl+Alt+V to pause before reply",
+      statusBarTooltip: "CodeWhisper: Claude is working — click or press Alt+Q to pause before reply",
       session,
     };
   }
@@ -452,12 +452,12 @@ function pickWorkspaceSessionState(status, workspace, activeClaudeTabLabel = "")
 }
 
 /**
- * Compute the workspace-scoped action when the user clicks the single `🎙` button or presses `Ctrl+Alt+V`.
+ * Compute the workspace-scoped action when the user clicks the single `🎙` button or presses `Alt+Q`.
  *
  * @param {any | null} status - Hub `/status` JSON, or `null` when Hub is offline
  * @param {{ workspacePath?: string, workspaceName?: string }} workspace
  * @param {string} [activeClaudeTabLabel=""]
- * @returns {{ action: "unmute" | "mute" | "focus" | "start_voice", focusTarget?: string, target?: string }}
+ * @returns {{ action: "unmute" | "interrupt" | "mute" | "focus" | "start_voice", focusTarget?: string, target?: string }}
  */
 function computeToggleAction(status, workspace, activeClaudeTabLabel = "") {
   if (!status || typeof status !== "object") {
@@ -477,22 +477,27 @@ function computeToggleAction(status, workspace, activeClaudeTabLabel = "") {
     return { action: "unmute" };
   }
 
-  // 2. If this workspace has an enrolled session actively speaking or listening -> mute (pause-and-park 180s)
-  if (wsSession && (wsState === "speaking" || wsState === "listening")) {
+  // 2. If this workspace has an enrolled session actively speaking -> interrupt playback and jump straight to listening
+  if (wsSession && wsState === "speaking") {
+    return { action: "interrupt", target: wsSession.session_id };
+  }
+
+  // 3. If this workspace has an enrolled session actively listening -> mute (pause-and-park 180s)
+  if (wsSession && wsState === "listening") {
     return { action: "mute" };
   }
 
-  // 3. If this workspace has an enrolled session parked (e.g., another workspace/tab held focus) -> pull focus here
+  // 4. If this workspace has an enrolled session parked (e.g., another workspace/tab held focus) -> pull focus here
   if (wsSession && wsState === "parked" && wsSession.session_id) {
     return { action: "focus", target: wsSession.session_id };
   }
 
-  // 4. If this workspace has an enrolled session in `busy` -> mute so Claude parks silently when done
+  // 5. If this workspace has an enrolled session in `busy` -> mute so Claude parks silently when done
   if (wsSession && wsState === "busy") {
     return { action: "mute" };
   }
 
-  // 5. No active voice session for this workspace -> start `/voice`
+  // 6. No active voice session for this workspace -> start `/voice`
   return { action: "start_voice" };
 }
 

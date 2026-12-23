@@ -73,7 +73,7 @@ Build and install the zero-dependency companion extension (`vscode-extension/` �
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.1.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.2.vsix --force
 ```
 
 ### 5. Verify your environment
@@ -133,14 +133,14 @@ Additional multi-window safeguards:
 
 ### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`) / 极简 VS Code 伴侣插件
 
-- **Single `🎙` toggle button:** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars, plus left-hand 2-key shortcut `Alt+Q`, switching dynamically across idle, active, and paused states.
+- **Single `🎙` toggle button:** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars, plus left-hand 2-key shortcut `Alt+Q`: interrupts playback and jumps straight to `Listening` (`POST /control/interrupt`) while speaking, pauses/resumes while listening or busy, or starts `/voice` in one click via the native messaging pipe.
 - **Active-only Status Bar:** Shows a single right-hand Status Bar indicator only while voice mode is active or paused in the current workspace; stays completely hidden when idle or when the Hub is offline.
 - **Split-screen visibility & multi-tab Follow-Focus:** Reports exact VS Code window focus, visible Claude panels, and active Claude tab labels to `POST /control/vscode-focus`. Side-by-side layouts (`left code + right Claude`) keep listening seamlessly, while switching to another tab that covers Claude pauses immediately (and suppresses the legacy floating tkinter overlay while connected).
 - **Offline packaging & install:** Zero npm/`vsce` dependencies — package and install via:
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.1.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.2.vsix --force
 ```
 
 ---

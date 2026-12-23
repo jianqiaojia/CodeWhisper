@@ -180,7 +180,7 @@ test("computeToggleAction handles all workspace & hub states accurately", () => 
     { action: "start_voice" }
   );
 
-  // Speaking in this workspace -> mute
+  // Speaking in this workspace -> interrupt (immediately cut speech & jump to listening)
   assert.deepEqual(
     computeToggleAction(
       {
@@ -200,7 +200,7 @@ test("computeToggleAction handles all workspace & hub states accurately", () => 
       ws,
       "claude-voice"
     ),
-    { action: "mute" }
+    { action: "interrupt", target: "sess-cw" }
   );
 
   // Listening in this workspace -> mute
@@ -428,6 +428,10 @@ test("pickWorkspaceSessionState derives context keys and active-only status bar"
   assert.equal(listening.voicePaused, false);
   assert.equal(listening.showStatusBar, true);
   assert.equal(listening.statusBarText, "$(mic) Listening");
+  assert.equal(
+    listening.statusBarTooltip,
+    "CodeWhisper: Listening — click or press Alt+Q to pause"
+  );
 
   // Speaking
   const speaking = pickWorkspaceSessionState(
@@ -453,6 +457,10 @@ test("pickWorkspaceSessionState derives context keys and active-only status bar"
   assert.equal(speaking.voicePaused, false);
   assert.equal(speaking.showStatusBar, true);
   assert.equal(speaking.statusBarText, "$(unmute) Speaking");
+  assert.equal(
+    speaking.statusBarTooltip,
+    "CodeWhisper: Speaking — click or press Alt+Q to interrupt and speak"
+  );
 
   // Busy (not paused)
   const busy = pickWorkspaceSessionState(
@@ -899,5 +907,71 @@ test("HubClient.postStartVoice posts exact wire payload, headers, and parses sta
   assert.equal(missRes.ok, true);
   assert.equal(missRes.statusCode, 200);
   assert.deepEqual(missRes.data, { started: false, reason: "no_live_pipe" });
+});
+
+test("HubClient.postInterrupt posts exact wire payload to /control/interrupt and parses response", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codewhisper-interrupt-test-"));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const seenRequests = [];
+  let responseBody = { interrupted: true, session_id: "sess-cw", state: "speaking" };
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      seenRequests.push({
+        method: req.method,
+        url: req.url,
+        host: req.headers.host,
+        origin: req.headers.origin,
+        authorization: req.headers.authorization,
+        contentType: req.headers["content-type"],
+        body: bodyStr ? JSON.parse(bodyStr) : null,
+      });
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(responseBody));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const port = server.address().port;
+  fs.writeFileSync(path.join(tmpDir, "hub.json"), JSON.stringify({ port }), "utf8");
+  fs.writeFileSync(path.join(tmpDir, "hub.token"), "interrupt-secret\n", "utf8");
+
+  const client = new HubClient({ dataDir: tmpDir, timeoutMs: 1000 });
+
+  // 1. Targeted interrupt
+  const targetRes = await client.postInterrupt("sess-cw");
+  assert.equal(targetRes.ok, true);
+  assert.equal(targetRes.statusCode, 200);
+  assert.deepEqual(targetRes.data, { interrupted: true, session_id: "sess-cw", state: "speaking" });
+
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].method, "POST");
+  assert.equal(seenRequests[0].url, "/control/interrupt");
+  assert.equal(seenRequests[0].host, `127.0.0.1:${port}`);
+  assert.equal(seenRequests[0].origin, undefined);
+  assert.equal(seenRequests[0].authorization, "Bearer interrupt-secret");
+  assert.equal(seenRequests[0].contentType, "application/json");
+  assert.deepEqual(seenRequests[0].body, { target: "sess-cw" });
+
+  // 2. Untargeted interrupt sends empty JSON object `{}`
+  responseBody = { interrupted: false, reason: "not_speaking" };
+  const emptyRes = await client.postInterrupt();
+  assert.equal(emptyRes.ok, true);
+  assert.equal(emptyRes.statusCode, 200);
+  assert.deepEqual(emptyRes.data, { interrupted: false, reason: "not_speaking" });
+
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[1].method, "POST");
+  assert.equal(seenRequests[1].url, "/control/interrupt");
+  assert.deepEqual(seenRequests[1].body, {});
 });
 
