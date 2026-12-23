@@ -199,12 +199,24 @@ class VoiceHubOverlay:
             return f"[Active: {active_sess.label} ({active_sess.state.value})]"
         return "[Active: none (idle)]"
 
-    def _sync_companion_visibility(self, root: Any, overlay_suppressed: bool) -> None:
-        """Toggle tkinter root visibility strictly on the Tk thread based on companion status."""
-        if overlay_suppressed and not self._hidden_by_companion:
+    @classmethod
+    def _should_hide_overlay(cls, status: HubStatusResponse | None) -> bool:
+        """Hide legacy tkinter overlay whenever companion is active OR no enrolled voice session is active."""
+        if status is None:
+            return True
+        if status.overlay_suppressed:
+            return True
+        return not any(
+            s.enrolled_voice and s.state != SessionState.IDLE
+            for s in status.sessions
+        )
+
+    def _sync_companion_visibility(self, root: Any, should_hide: bool) -> None:
+        """Toggle tkinter root visibility strictly on the Tk thread."""
+        if should_hide and not self._hidden_by_companion:
             root.withdraw()
             self._hidden_by_companion = True
-        elif not overlay_suppressed and self._hidden_by_companion:
+        elif not should_hide and self._hidden_by_companion:
             root.deiconify()
             try:
                 root.attributes("-topmost", True)
@@ -235,7 +247,7 @@ class VoiceHubOverlay:
             pass
 
         initial = self._get_latest_status()
-        if initial is not None and initial.overlay_suppressed:
+        if self._should_hide_overlay(initial):
             root.withdraw()
             self._hidden_by_companion = True
 
@@ -341,7 +353,7 @@ class VoiceHubOverlay:
             try:
                 status = self._get_latest_status()
                 if status is not None:
-                    self._sync_companion_visibility(root, status.overlay_suppressed)
+                    self._sync_companion_visibility(root, self._should_hide_overlay(status))
                     status_var.set(self._format_status_text(status))
 
                     enrolled = self._enrolled_sessions(status)

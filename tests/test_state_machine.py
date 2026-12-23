@@ -1647,6 +1647,29 @@ def test_overlay_companion_suppression_and_hidden_claude_status_text() -> None:
     assert st.paused_hidden_claude is True
     assert st.overlay_suppressed is False
     assert overlay._format_status_text(st) == "[Paused: Claude hidden]"
+    # Default config disables the legacy floating overlay altogether
+    assert HubSettings().enable_overlay is False
+    assert overlay._should_hide_overlay(None) is True
+    # Overlay stays hidden when no active enrolled session exists (prevents popup during VS Code restart)
+    assert overlay._should_hide_overlay(st) is True
+
+    # Only when an enrolled session is actively speaking/listening/parked AND companion is NOT suppressing it
+    engine.register_session(RegisterSessionRequest(session_id="s-ov", cwd=r"C:\Personal\CodeWhisper"))
+    engine.sessions["s-ov"].state = SessionState.LISTENING
+    assert overlay._should_hide_overlay(engine.get_status()) is False
+    # Companion suppression still hides it immediately
+    engine.on_vscode_focus(
+        VSCodeFocusRequest(
+            window_id="win-overlay-test",
+            workspace_path=r"C:\Personal\CodeWhisper",
+            workspace_name="CodeWhisper",
+            window_focused=True,
+            has_claude_tabs=True,
+            claude_visible=True,
+            overlay_suppressed=True,
+        )
+    )
+    assert overlay._should_hide_overlay(engine.get_status()) is True
 
 
 @pytest.mark.asyncio

@@ -194,9 +194,9 @@ Azure AI Speech Free tier (`F0`) provides **5 hours/month STT** and **0.5 millio
 
 ```bash
 codewhisper doctor                          # Full diagnostic check (deps, audio, Azure, Maestro, Hub)
-codewhisper start-hub                       # Run Voice Hub in foreground (with overlay)
+codewhisper start-hub                       # Run Voice Hub in foreground (overlay disabled by default)
 codewhisper start-hub --background          # Run Voice Hub detached in background
-codewhisper start-hub --no-overlay          # Run without floating tkinter HUD
+codewhisper start-hub --no-overlay          # Force-disable legacy floating tkinter HUD even if enabled in config
 codewhisper status                          # Show active window, registered sessions, mute/focus state
 codewhisper stop-hub                        # Gracefully shut down the Voice Hub
 codewhisper set-voice --list                # Show current voice and configured voice presets

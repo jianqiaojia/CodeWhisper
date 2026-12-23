@@ -134,7 +134,7 @@ class HubSettings(BaseModel):
     speak_on_notification: bool = True
     default_park_lease_sec: float = 180.0
     stop_dedup_window_sec: float = 15.0
-    enable_overlay: bool = True
+    enable_overlay: bool = False
     voice_pool: list[str] = Field(default_factory=lambda: list(DEFAULT_VOICE_POOL))
 
 

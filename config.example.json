@@ -8,7 +8,7 @@
     "speak_on_notification": true,
     "default_park_lease_sec": 180.0,
     "stop_dedup_window_sec": 15.0,
-    "enable_overlay": true,
+    "enable_overlay": false,
     "voice_pool": [
       "en-US-Ava:DragonHDV3Neural",
       "zh-CN-Xiaochen:DragonHDV3Neural",
