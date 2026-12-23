@@ -24,12 +24,15 @@ const {
   buildVSCodeFocusPayload,
   computeClaudeTabSnapshot,
   computeToggleAction,
+  decideStartVoiceFallback,
   pickWorkspaceSessionState,
 } = require("./lib/tab_state");
 
 const POLL_ONLINE_MS = 1500;
 const POLL_OFFLINE_MS = 5000;
 const FOCUS_DEBOUNCE_MS = 40;
+const START_VOICE_RETRY_INTERVAL_MS = 500;
+const START_VOICE_RETRY_MAX_MS = 15000;
 
 let activeController = null;
 
@@ -104,6 +107,9 @@ class CompanionController {
     this.lastVoicePaused = null;
     this.voiceToastDisposable = null;
     this.voicePickerOpen = false;
+    this.startVoiceInFlight = false;
+    this.startRetryTimer = null;
+    this.startRetryResolve = null;
 
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     this.statusBar.command = "codewhisper.toggleVoice";
@@ -154,6 +160,15 @@ class CompanionController {
     if (this.startRefreshTimer) {
       clearTimeout(this.startRefreshTimer);
       this.startRefreshTimer = null;
+    }
+    if (this.startRetryTimer) {
+      clearTimeout(this.startRetryTimer);
+      this.startRetryTimer = null;
+    }
+    if (this.startRetryResolve) {
+      const resolve = this.startRetryResolve;
+      this.startRetryResolve = null;
+      resolve();
     }
     if (this.voiceToastDisposable) {
       try {
@@ -488,54 +503,136 @@ class CompanionController {
     }
   }
 
-  async _startVoice(workspace, snapshot) {
-    const startRes = await this.client.postStartVoice({
-      workspace_path: (workspace && workspace.workspacePath) || "",
-      workspace_name: (workspace && workspace.workspaceName) || "",
-      workspace_paths: Array.isArray(workspace && workspace.workspacePaths) ? workspace.workspacePaths : [],
-      workspace_names: Array.isArray(workspace && workspace.workspaceNames) ? workspace.workspaceNames : [],
-      tab_label: (snapshot && snapshot.active_claude_tab_label) || "",
-      prompt: "/voice",
-    });
-
-    if (startRes && startRes.ok && startRes.data && startRes.data.started === true) {
-      vscode.window.setStatusBarMessage("$(mic) Starting voice mode...", 4000);
-      if (this.startRefreshTimer) {
-        clearTimeout(this.startRefreshTimer);
+  _sleepRetry(ms) {
+    return new Promise((resolve) => {
+      if (this.disposed) {
+        resolve();
+        return;
       }
-      this.startRefreshTimer = setTimeout(() => {
-        this.startRefreshTimer = null;
-        void this.refreshStatus();
-      }, 1000);
+      this.startRetryResolve = resolve;
+      this.startRetryTimer = setTimeout(() => {
+        this.startRetryTimer = null;
+        this.startRetryResolve = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  async _startVoice(workspace, snapshot) {
+    if (this.startVoiceInFlight) {
+      this._showVoiceToast("$(sync~spin) Still waiting for Claude tab to initialize...", 3000);
       return;
     }
-
-    // Hub is offline or no live messaging pipe exists for this tab yet:
-    // never silently copy-only — open a visible prefilled Claude panel ready for 1 Enter.
+    this.startVoiceInFlight = true;
     try {
-      await vscode.env.clipboard.writeText("/voice");
-    } catch (_err) {
-      // Clipboard write is best-effort.
-    }
+      let currentSnapshot = snapshot || this._captureSnapshot();
+      const buildPayload = (snap) => ({
+        workspace_path: (workspace && workspace.workspacePath) || "",
+        workspace_name: (workspace && workspace.workspaceName) || "",
+        workspace_paths: Array.isArray(workspace && workspace.workspacePaths) ? workspace.workspacePaths : [],
+        workspace_names: Array.isArray(workspace && workspace.workspaceNames) ? workspace.workspaceNames : [],
+        tab_label: (snap && snap.active_claude_tab_label) || "",
+        prompt: "/voice",
+      });
 
-    try {
-      await vscode.commands.executeCommand(
-        "claude-vscode.editor.open",
-        undefined,
-        "/voice",
-        undefined,
-        undefined,
-        undefined,
-        { programmatic: "honor-preferred-location" }
-      );
-      vscode.window.setStatusBarMessage("$(mic) Press Enter in Claude to start /voice", 6000);
-    } catch (_err) {
-      try {
-        await vscode.commands.executeCommand("claude-vscode.editor.openLast");
-      } catch (_fallbackErr) {
-        // Ignore if Claude Code extension is not installed.
+      let startRes = await this.client.postStartVoice(buildPayload(currentSnapshot));
+      if (this.disposed) {
+        return;
       }
-      void vscode.window.showInformationMessage("Copied /voice — paste and press Enter in Claude.");
+
+      // Brand-new Claude Code tabs take ~3–8s to boot claude.exe and connect codewhisper-mcp.
+      // When the user already has a Claude tab open in this window and the Hub is online,
+      // poll briefly for the standby pipe instead of prematurely opening a duplicate Claude tab.
+      let nextStep = decideStartVoiceFallback(startRes, currentSnapshot);
+      if (nextStep === "wait_pipe") {
+        this._showVoiceToast("$(sync~spin) Waiting for Claude tab to initialize...", START_VOICE_RETRY_MAX_MS + 4000);
+        const deadline = Date.now() + START_VOICE_RETRY_MAX_MS;
+        while (!this.disposed && Date.now() < deadline) {
+          await this._sleepRetry(START_VOICE_RETRY_INTERVAL_MS);
+          if (this.disposed) {
+            return;
+          }
+          currentSnapshot = this._captureSnapshot();
+          if (!currentSnapshot.claude_visible && !currentSnapshot.has_claude_tabs) {
+            // User closed the Claude tab while waiting — abort silently instead of forcing a new tab.
+            this._showVoiceToast("$(mic) Cancelled — Claude tab was closed", 2500);
+            return;
+          }
+          startRes = await this.client.postStartVoice(buildPayload(currentSnapshot));
+          nextStep = decideStartVoiceFallback(startRes, currentSnapshot);
+          if (nextStep !== "wait_pipe") {
+            break;
+          }
+        }
+        if (nextStep === "wait_pipe") {
+          nextStep = "focus_existing";
+        }
+      }
+
+      if (this.disposed) {
+        return;
+      }
+
+      if (nextStep === "started") {
+        if (currentSnapshot && currentSnapshot.has_claude_tabs && !currentSnapshot.claude_visible) {
+          try {
+            await vscode.commands.executeCommand("claude-vscode.focus");
+          } catch (_err) {
+            // Ignore if focus command is unavailable.
+          }
+        }
+        this._showVoiceToast("$(mic) Starting voice mode...", 4000);
+        if (this.startRefreshTimer) {
+          clearTimeout(this.startRefreshTimer);
+        }
+        this.startRefreshTimer = setTimeout(() => {
+          this.startRefreshTimer = null;
+          void this.refreshStatus();
+        }, 1000);
+        return;
+      }
+
+      // Fallback when no live messaging pipe became ready:
+      // - If the user ALREADY has a Claude tab open (visible or covered), NEVER spawn a duplicate second tab!
+      //   Copy /voice, focus the existing Claude tab, and tell them to paste + Enter.
+      // - Only open a new prefilled Claude tab when NO Claude tab exists in this window yet.
+      try {
+        await vscode.env.clipboard.writeText("/voice");
+      } catch (_err) {
+        // Clipboard write is best-effort.
+      }
+
+      if (nextStep === "focus_existing") {
+        try {
+          await vscode.commands.executeCommand("claude-vscode.focus");
+        } catch (_err) {
+          // Ignore if focus command is unavailable.
+        }
+        this._showVoiceToast("$(mic) Copied /voice — press Ctrl+V & Enter in this tab", 6000);
+        return;
+      }
+
+      try {
+        await vscode.commands.executeCommand(
+          "claude-vscode.editor.open",
+          undefined,
+          "/voice",
+          undefined,
+          undefined,
+          undefined,
+          { programmatic: "honor-preferred-location" }
+        );
+        this._showVoiceToast("$(mic) Press Enter in Claude to start /voice", 6000);
+      } catch (_err) {
+        try {
+          await vscode.commands.executeCommand("claude-vscode.editor.openLast");
+        } catch (_fallbackErr) {
+          // Ignore if Claude Code extension is not installed.
+        }
+        void vscode.window.showInformationMessage("Copied /voice — paste and press Enter in Claude.");
+      }
+    } finally {
+      this.startVoiceInFlight = false;
     }
   }
 }

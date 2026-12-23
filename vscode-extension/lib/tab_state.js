@@ -694,6 +694,37 @@ function computeToggleAction(status, workspace, activeClaudeTabLabel = "") {
   return { action: "start_voice" };
 }
 
+/**
+ * Decide how `_startVoice` should handle a non-started `POST /control/start-voice` response.
+ *
+ * - `"wait_pipe"`: A Claude tab is already open in this window (visible or covered) and the Hub is online,
+ *   but no standby pipe registered yet (typical for a brand-new tab still booting `claude.exe` / `codewhisper-mcp`).
+ *   Poll briefly for the pipe instead of opening a duplicate tab.
+ * - `"focus_existing"`: A Claude tab already exists in this window and retrying failed (or Hub is offline);
+ *   never spawn a duplicate second Claude tab — focus the existing tab and prompt Ctrl+V + Enter.
+ * - `"open_new_tab"`: No Claude tab exists in this window yet; open a prefilled Claude editor tab with `/voice`.
+ *
+ * @param {any | null | undefined} startRes
+ * @param {{ claude_visible?: boolean, has_claude_tabs?: boolean } | null | undefined} snapshot
+ * @returns {"started" | "wait_pipe" | "focus_existing" | "open_new_tab"}
+ */
+function decideStartVoiceFallback(startRes, snapshot) {
+  if (startRes && startRes.ok && startRes.data && startRes.data.started === true) {
+    return "started";
+  }
+  const hasClaudeTab = Boolean(snapshot && (snapshot.claude_visible || snapshot.has_claude_tabs));
+  if (
+    hasClaudeTab &&
+    startRes &&
+    startRes.ok &&
+    startRes.data &&
+    startRes.data.reason === "no_standby_session_with_pipe"
+  ) {
+    return "wait_pipe";
+  }
+  return hasClaudeTab ? "focus_existing" : "open_new_tab";
+}
+
 module.exports = {
   CLAUDE_PANEL_VIEW_TYPE_TOKEN,
   DEFAULT_VOICE_PRESETS,
@@ -709,4 +740,5 @@ module.exports = {
   findWorkspaceSession,
   pickWorkspaceSessionState,
   computeToggleAction,
+  decideStartVoiceFallback,
 };

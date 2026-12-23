@@ -858,7 +858,12 @@ def _cmd_install_claude(args: argparse.Namespace) -> int:
         "command": mcp_cmd,
         "args": mcp_args,
     }
-    mcp_servers["codewhisper"] = mcp_entry
+    # Place `codewhisper` first in `mcpServers` so newly opened Claude tabs connect it immediately
+    # instead of waiting behind slower enterprise/agency MCP servers before standby pipe registration.
+    claude_json["mcpServers"] = {
+        "codewhisper": mcp_entry,
+        **{k: v for k, v in mcp_servers.items() if k != "codewhisper"},
+    }
 
     # 2. Prepare ~/.claude/settings.json merge (env, permissions, hooks)
     settings = _load_json_dict(claude_settings_path)

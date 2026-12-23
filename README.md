@@ -19,7 +19,7 @@ See [docs/architecture.md](docs/architecture.md) for the full set of Mermaid dia
 ```mermaid
 flowchart TB
     subgraph VSC["VS Code (Multi-Window / Multi-Tab)"]
-        EXT["Companion Extension<br/>jianqiaojia.codewhisper-voice (v0.2.4)<br/>Single 🎙 button + Alt+Q + Active-Only Status Bar Voice Picker"]
+        EXT["Companion Extension<br/>jianqiaojia.codewhisper-voice (v0.2.5)<br/>Single 🎙 button + Alt+Q + Active-Only Status Bar Voice Picker"]
         CLAUDE["Claude Code Tabs (claude.exe)<br/>+ codewhisper-mcp.exe (Standby Pipe)<br/>+ codewhisper-hook.exe (Stop/Notify)"]
     end
 
@@ -74,13 +74,13 @@ This safely merges:
 - `~/.claude/settings.json` -> `MCP_TOOL_TIMEOUT=300000` (300s ceiling for the unified 180s pause lease), `mcp__codewhisper__*` permissions, and `Stop` / `Notification` hooks (`codewhisper-hook stop` / `codewhisper-hook notify`)
 - `~/.claude/skills/voice/SKILL.md` -> bundled `/voice` skill auto-installed for new machines
 
-### 4. Install the VS Code Companion Extension (offline `.vsix` v0.2.4)
+### 4. Install the VS Code Companion Extension (offline `.vsix` v0.2.5)
 
 Build and install the zero-dependency companion extension (`vscode-extension/` — no npm or `vsce` needed):
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.4.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.5.vsix --force
 ```
 
 For full fresh-machine installation (Windows, Dev Box RDP, macOS) and Azure Speech F0 reuse steps, see [docs/setup-guide.md](docs/setup-guide.md).
@@ -152,7 +152,7 @@ CodeWhisper synthesizes Neural TTS at **24kHz (`riff-24khz-16bit-mono-pcm`)** an
 
 See [docs/voices.md](docs/voices.md) for the complete verified voice & role catalog (`en-US`, `zh-CN`, `en-IN`, DragonHD V3 / Omni / Flash / MAI-Voice 2.1, styles, `RolePlayList`), F0 vs S0 comparison, and custom `voice_presets` configuration.
 
-### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`, v0.2.4) / 极简 VS Code 伴侣插件
+### Ultra-Minimal VS Code Companion Extension (`vscode-extension/`, v0.2.5) / 极简 VS Code 伴侣插件
 
 - **Single `🎙` toggle button + sole shortcut (`Alt+Q`):** Appears on the Claude Code editor panel (`editor/title`) and sidebar (`view/title`) title bars with **zero extra buttons**. `Alt+Q` interrupts playback and jumps straight to `Listening` (`POST /control/interrupt`) while speaking, pauses/resumes while listening or busy, or starts `/voice` in one click via the native messaging pipe.
 - **Active-only Status Bar + QuickPick voice picker:** Shows the right-hand voice status indicator and a compact voice selector (`$(account) Ava`) **only** while voice mode is active or paused in the current workspace; both stay completely hidden when idle or when the Hub is offline. Clicking the voice selector (or running `CodeWhisper: Select Voice`) opens a native VS Code QuickPick of your configured `voice_presets` and hot-switches via `POST /control/voice`.
@@ -161,7 +161,7 @@ See [docs/voices.md](docs/voices.md) for the complete verified voice & role cata
 
 ```bash
 python vscode-extension/scripts/package_vsix.py
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.4.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.5.vsix --force
 ```
 
 ---

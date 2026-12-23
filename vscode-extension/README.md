@@ -5,7 +5,7 @@ Ultra-minimal, zero-dependency VS Code companion extension for CodeWhisper V2.
 ## What It Does
 
 - **Single dynamic toggle button** (`$(mic)` / `$(unmute)` / `$(debug-pause)`) on Claude Code editor panel and sidebar title bars, with `Alt+Q` as the sole keyboard shortcut (zero extra title-bar buttons).
-- **One-click voice start**: calls `POST /control/start-voice` on the local CodeWhisper Hub to inject `/voice` directly into the active Claude tab via its local messaging pipe; if the Hub is offline or no live pipe is registered yet, opens a Claude editor panel prefilled with `/voice` (with automatic clipboard fallback).
+- **One-click voice start**: calls `POST /control/start-voice` on the local CodeWhisper Hub to inject `/voice` directly into the active Claude tab via its local messaging pipe (polling briefly while a brand-new tab finishes booting `claude.exe` / `codewhisper-mcp` so it starts in place without ever opening a duplicate tab); only opens a new prefilled Claude panel when no Claude tab is open yet.
 - **Active-only Status Bar indicators & QuickPick voice selector**: shows the voice status indicator (`Speaking` / `Listening` / `Voice Paused` / `Voice Busy`) alongside a compact voice selector (`$(account) Ava`) on the right Status Bar **only** while an enrolled voice session is active or paused in the current workspace; both items stay completely hidden for standby (`enrolled_voice: false`) or idle sessions and when the Hub is offline. Clicking the voice selector (or running `CodeWhisper: Select Voice`) opens a native VS Code QuickPick list of your configured `voice_presets` (`POST /control/voice`) and persists the selection to `~/.codewhisper/config.json` with no Hub restart required.
 - **Split-screen & multi-tab Follow-Focus**: reports exact VS Code window focus, visible Claude Code editor panels, and active Claude tab label to the local CodeWhisper Hub (`POST /control/vscode-focus`) so side-by-side code + Claude keeps listening while covered Claude tabs pause cleanly.
 - **Overlay suppression**: tells the local Hub that the native VS Code companion is active so the legacy floating tkinter overlay stays hidden.
@@ -28,7 +28,7 @@ python scripts/package_vsix.py
 The built archive is written to `dist/codewhisper-voice-<version>.vsix` and can be installed locally with:
 
 ```bash
-code --install-extension dist/codewhisper-voice-0.2.4.vsix --force
+code --install-extension dist/codewhisper-voice-0.2.5.vsix --force
 ```
 
 ## Tests

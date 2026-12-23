@@ -462,6 +462,19 @@ def test_cli_install_claude_writes_forward_slash_hook_commands_for_git_bash(
     from codewhisper import cli
 
     fake_home = Path(tmp_path)
+    # Seed pre-existing slow MCP servers with `codewhisper` non-first to verify idempotent promotion + order preservation
+    (fake_home / ".claude.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "enghub": {"type": "stdio", "command": "agency"},
+                    "codewhisper": {"type": "stdio", "command": "old-codewhisper"},
+                    "ado": {"type": "stdio", "command": "agency"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: fake_home))
     monkeypatch.setattr(
         cli,
@@ -475,6 +488,9 @@ def test_cli_install_claude_writes_forward_slash_hook_commands_for_git_bash(
 
     rc = cli.main(["install-claude"])
     assert rc == 0
+
+    claude_cfg = json.loads((fake_home / ".claude.json").read_text(encoding="utf-8"))
+    assert list(claude_cfg["mcpServers"].keys()) == ["codewhisper", "enghub", "ado"]
 
     settings_path = fake_home / ".claude" / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))

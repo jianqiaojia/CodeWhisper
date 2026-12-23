@@ -12,6 +12,7 @@ const {
   buildVSCodeFocusPayload,
   computeClaudeTabSnapshot,
   computeToggleAction,
+  decideStartVoiceFallback,
   findWorkspaceSession,
   formatVoiceShortName,
   isClaudePanelTab,
@@ -1319,5 +1320,59 @@ test("pickWorkspaceSessionState populates voiceStatusBarText strictly when showS
       `expected voice tooltip for ${state}`
     );
   }
+});
+
+test("decideStartVoiceFallback waits for standby pipe on visible Claude tabs and never spawns duplicate tabs", () => {
+  // 1. Pipe injection succeeded -> started
+  assert.equal(
+    decideStartVoiceFallback({ ok: true, data: { started: true, method: "messaging_pipe" } }, { claude_visible: true }),
+    "started"
+  );
+
+  // 2. Visible OR covered brand-new Claude tab + Hub online but pipe still booting -> wait_pipe
+  assert.equal(
+    decideStartVoiceFallback(
+      { ok: true, data: { started: false, reason: "no_standby_session_with_pipe" } },
+      { claude_visible: true, has_claude_tabs: true }
+    ),
+    "wait_pipe"
+  );
+  assert.equal(
+    decideStartVoiceFallback(
+      { ok: true, data: { started: false, reason: "no_standby_session_with_pipe" } },
+      { claude_visible: false, has_claude_tabs: true }
+    ),
+    "wait_pipe"
+  );
+
+  // 3. Open Claude tab (visible or covered) + Hub offline or non-pipe failure -> focus_existing (NEVER open duplicate tab!)
+  assert.equal(
+    decideStartVoiceFallback({ ok: false, statusCode: 0, error: "ECONNREFUSED" }, { claude_visible: true, has_claude_tabs: true }),
+    "focus_existing"
+  );
+  assert.equal(
+    decideStartVoiceFallback({ ok: false, statusCode: 0, error: "ECONNREFUSED" }, { claude_visible: false, has_claude_tabs: true }),
+    "focus_existing"
+  );
+  assert.equal(
+    decideStartVoiceFallback(
+      { ok: true, data: { started: false, reason: "pipe_error:OSError" } },
+      { claude_visible: true, has_claude_tabs: true }
+    ),
+    "focus_existing"
+  );
+
+  // 4. NO Claude tab open at all -> open_new_tab (prefilled with /voice)
+  assert.equal(
+    decideStartVoiceFallback(
+      { ok: true, data: { started: false, reason: "no_standby_session_with_pipe" } },
+      { claude_visible: false, has_claude_tabs: false }
+    ),
+    "open_new_tab"
+  );
+  assert.equal(
+    decideStartVoiceFallback({ ok: false, statusCode: 0, error: "ECONNREFUSED" }, { claude_visible: false, has_claude_tabs: false }),
+    "open_new_tab"
+  );
 });
 

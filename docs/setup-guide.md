@@ -220,7 +220,7 @@ AZURE_CONFIG_DIR="$HOME/.azure-personal" az login --use-device-code
 ```
 
 ```bash
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.4.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.5.vsix --force
 ```
 
 ### macOS
@@ -230,7 +230,7 @@ code --install-extension vscode-extension/dist/codewhisper-voice-0.2.4.vsix --fo
 ```
 
 ```bash
-code --install-extension vscode-extension/dist/codewhisper-voice-0.2.4.vsix --force
+code --install-extension vscode-extension/dist/codewhisper-voice-0.2.5.vsix --force
 ```
 
 安装完成后，**重启（或 Reload Window）所有 VS Code 窗口**，让新的 MCP Server、Hooks 与 `codewhisper-voice` 伴侣扩展一并生效。
