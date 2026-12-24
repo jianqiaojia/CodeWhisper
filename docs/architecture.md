@@ -90,71 +90,72 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    actor User as 用户 (耳麦 / 扬声器)
-    participant AUDIO as Voice Hub 音频引擎<br/>(24kHz 播放 + 16kHz 热麦)
-    participant AZ as Azure AI Speech F0<br/>(REST TTS / Fast STT)
+    actor User as 用户<br/>(耳麦 / 扬声器)
+    participant AUDIO as Hub 音频引擎<br/>(24kHz 播放 + 16kHz 热麦)
+    participant AZ as Azure Speech F0<br/>(REST TTS / Fast STT)
     participant HUB as Voice Hub 状态机<br/>(127.0.0.1:8765)
     participant MCP as codewhisper-mcp<br/>(stdio Bridge)
-    participant CLAUDE as VS Code Claude Code<br/>(LLM + 本地工具 + 聊天窗口)
+    participant CLAUDE as VS Code Claude Code<br/>(LLM + 工具 + 聊天窗)
 
-    rect rgb(35, 42, 60)
+    rect rgba(88, 166, 255, 0.08)
         Note over User,CLAUDE: 【第 0 轮：/voice 启动后首次开麦，先听你说第 1 句话】
-        CLAUDE->>MCP: 调用 voice_converse(say="嗨，我在听，请说。", expect_reply=True)
-        MCP->>HUB: POST /converse (长连接等待，MCP_TOOL_TIMEOUT=300s)
-        HUB->>AZ: REST TTS 合成 24kHz PCM WAV (DragonHD V3)
-        AZ-->>HUB: WAV 音频
-        HUB->>AUDIO: 30ms 分块播报 "嗨，我在听，请说。"
-        AUDIO-->>User: 扬声器 / 耳机播放提示音
-        AUDIO->>AUDIO: 复用常驻热麦进入 16kHz VAD 录音 (状态: LISTENING)
-        User->>AUDIO: 说出需求 (如 "帮我查一下 server.py 的报错原因") -> 停顿 0.85s 自动收尾
-        AUDIO-->>HUB: 捕获的 16kHz WAV 音频
-        HUB->>AZ: Fast Transcription REST STT (中英双语; Coach 模式走 SDK 发音评测)
-        AZ-->>HUB: transcript="帮我查一下 server.py 的报错原因" (+ pronunciation)
-        HUB-->>MCP: 返回 JSON {status: "ok", transcript, detected_language, pronunciation}
-        MCP-->>CLAUDE: 作为 voice_converse 的 tool_result 返回给模型 (Hub 状态切为 BUSY)
+        CLAUDE->>MCP: voice_converse(<br/>say="嗨，我在听，请说。",<br/>expect_reply=True)
+        MCP->>HUB: POST /converse<br/>(长连接，超时 300s)
+        HUB->>AZ: REST TTS (DragonHD V3)
+        AZ-->>HUB: 24kHz PCM WAV
+        HUB->>AUDIO: 30ms 分块播报开场提示
+        AUDIO-->>User: 播放 "嗨，我在听，请说。"
+        AUDIO->>AUDIO: 复用热麦进 VAD<br/>(状态: LISTENING)
+        User->>AUDIO: 说出需求 -> 停顿 0.85s 自动收尾<br/>("帮我查一下 server.py 的报错原因")
+        AUDIO-->>HUB: 16kHz WAV 人声
+        HUB->>AZ: Fast REST STT<br/>(中英自动识别 / Coach 发音评测)
+        AZ-->>HUB: transcript (+ pronunciation)
+        HUB-->>MCP: JSON {status: "ok",<br/>transcript, language}
+        MCP-->>CLAUDE: 返回 tool_result<br/>(Hub 切为 BUSY)
     end
 
-    rect rgb(34, 52, 48)
-        Note over User,CLAUDE: 【第 1 轮：Claude 干活 -> 同一条回复里完成「屏幕全量显示 + 口语摘要播报 + 继续听你下一句」】
-        CLAUDE->>CLAUDE: 正常思考 + 调用 Read / Grep / Edit / Bash 完成编码任务
-        CLAUDE->>User: ① 聊天窗口直接渲染完整可见回复:<br/>• "> 🎙 You: 帮我查一下 server.py 的报错原因"<br/>• 完整代码 / Diff / 表格 / 排查结论 (+ 可选 "> 💡 语法建议")
-        CLAUDE->>MCP: ② 同一条回复里立即调用 voice_converse(<br/>say="server.py 的问题查到了，是 288 行超时参数没传，我已经帮你修好并跑过单测。",<br/>grammar_tip="...", expect_reply=True)
-        Note over CLAUDE,HUB: 双轨分离原则：代码/路径/日志只上屏幕；say 仅保留 180 字以内自然口语摘要 (约 2~4 秒读完)
+    rect rgba(63, 185, 80, 0.08)
+        Note over User,CLAUDE: 【第 1 轮：Claude 干活 -> 同条回复「屏幕全量显示 + 语音摘要播报 + 听下一句」】
+        CLAUDE->>CLAUDE: 思考 + 调 Read/Grep/Edit/Bash
+        CLAUDE->>User: ① 聊天窗口直接渲染完整回复:<br/>• 顶部回显你的语音转写 (🎙 You: ...)<br/>• 完整代码 / Diff / 表格 / 结论 (+ 可选 💡 语法建议)
+        CLAUDE->>MCP: ② 同条回复立即调用 voice_converse(<br/>say="288行超时参数漏传，已修好并过单测",<br/>grammar_tip="...", expect_reply=True)
+        Note over CLAUDE,HUB: 双轨分离：代码/路径/日志只上屏幕，say 仅留 180 字内口语摘要 (2~4 秒读完)
         MCP->>HUB: POST /converse
-        HUB->>AZ: REST TTS 合成 24kHz PCM WAV (当前音色: Ava / 晓辰 / Meera)
-        AZ-->>HUB: 24kHz WAV
-        HUB->>AUDIO: 30ms 分块播报本轮摘要 (状态: SPEAKING)
-        AUDIO-->>User: 听到 Claude 口语总结 (屏幕同时可见完整代码与细节)
+        HUB->>AZ: REST TTS 24kHz WAV<br/>(Ava / 晓辰 / Meera)
+        AZ-->>HUB: 24kHz PCM WAV
+        HUB->>AUDIO: 30ms 分块播报<br/>(状态: SPEAKING)
+        AUDIO-->>User: 听到口语总结<br/>(屏幕同步看完整代码)
 
-        alt 播报途中你想打断直接说下一句
-            alt 耳机 / 硬件 AEC：直接开口 >= 90ms
-                User->>AUDIO: 开口说话
-                AUDIO->>AUDIO: <30ms 切停播报，保留 300ms pre-roll 直接续录
-            else 外放或任意设备：按 Alt+Q / 点 🎙
-                User->>HUB: POST /control/interrupt
-                HUB->>AUDIO: <30ms 切停播报 (不静音/不挂起)，直切 LISTENING
-                User->>AUDIO: 说话 -> 停顿 0.85s 结束录音
-            end
+        alt 播报中直接开口打断 (耳机 / 硬件 AEC，开口 ≥ 90ms)
+            User->>AUDIO: 直接开口说下一句
+            AUDIO->>AUDIO: 30ms 内切停播报<br/>保留 300ms pre-roll 续录
+            AUDIO-->>HUB: 16kHz WAV 人声
+        else 播报中手动打断 (外放或任意设备：按 Alt+Q / 点 🎙)
+            User->>HUB: 伴侣扩展 POST /control/interrupt
+            HUB->>AUDIO: 30ms 内切停播报<br/>直切 LISTENING (不挂起)
+            User->>AUDIO: 说话 -> 停顿 0.85s 收尾
+            AUDIO-->>HUB: 16kHz WAV 人声
         else 播报自然播完
-            AUDIO->>AUDIO: 静默转入 16kHz VAD 录音 (状态: LISTENING)
-            User->>AUDIO: 说出下一轮指令 (或说 "退出语音") -> 停顿 0.85s 结束
+            AUDIO->>AUDIO: 静默转入 VAD 录音<br/>(状态: LISTENING)
+            User->>AUDIO: 说下一轮指令 (或 "退出语音")<br/>停顿 0.85s 收尾
+            AUDIO-->>HUB: 16kHz WAV 人声
         end
 
-        HUB->>AZ: Fast Transcription REST STT 识别下一轮语音
+        HUB->>AZ: Fast REST STT 识别下一轮
         AZ-->>HUB: 下一轮 transcript
-        HUB-->>MCP: 返回 {status: "ok", transcript: "..."} (若为退出词则返回 status="exit")
-        MCP-->>CLAUDE: 进入下一轮 (直到 status="exit" 时调用一次 voice_end() 干净结束)
+        HUB-->>MCP: {status: "ok" | "exit",<br/>transcript}
+        MCP-->>CLAUDE: 进入下一轮<br/>(exit 时调 voice_end 结束)
     end
 
-    rect rgb(54, 42, 34)
-        Note over HUB,CLAUDE: 【兜底轨：如果 Claude 某轮忘了调 voice_converse 直接结束了文本回复】
-        CLAUDE-->>HUB: Stop Hook 触发 codewhisper-hook.exe stop (<10ms 非阻塞)
-        HUB->>HUB: 仅对已加入语音的会话生效 (15s 内刚播过则自动去重跳过)
-        HUB->>HUB: SpokenSummarizer 调本地 Agent Maestro 提取 2~4 句口语摘要
-        HUB->>AZ: REST TTS 合成摘要 WAV
-        AZ-->>HUB: WAV
-        HUB->>AUDIO: 后台队列播报 (不抢占其他已聚焦窗口的当前通话)
-        AUDIO-->>User: 依然能听到本轮结论的口语播报
+    rect rgba(210, 153, 34, 0.08)
+        Note over HUB,CLAUDE: 【兜底轨：若 Claude 某轮忘了调 voice_converse 直接结束文本回复】
+        CLAUDE-->>HUB: Stop Hook 触发<br/>codewhisper-hook.exe stop (10ms 内)
+        HUB->>HUB: 仅已加入语音会话生效<br/>(15s 内刚播过自动去重)
+        HUB->>HUB: SpokenSummarizer 调 Agent Maestro<br/>提取 2~4 句口语摘要
+        HUB->>AZ: REST TTS 合成摘要
+        AZ-->>HUB: 24kHz PCM WAV
+        HUB->>AUDIO: 后台队列播报<br/>(不抢占其他聚焦窗口)
+        AUDIO-->>User: 依然听到本轮结论的口语播报
     end
 ```
 
