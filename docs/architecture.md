@@ -195,3 +195,36 @@ flowchart LR
     CHECK -->|是: 纯外放无硬件AEC| SUPPRESS["自动抑制本句开口打断<br/>释放采集队列 (保留常驻热麦省冷启开销)<br/>仍支持 Alt+Q / 🎙 (/control/interrupt) 即时切听"]
     CHECK -->|否: 耳机 或 硬件AEC外放| ENABLE["开启全双工开口打断<br/>动态阈值 = max(0.025, 2.5 * 底噪)<br/>开口 >= 90ms 即刻停播并保留 pre-roll"]
 ```
+
+---
+
+## 6. 关键架构取舍（Why This Design）
+
+### 6.1 数据面 vs 控制面：为什么 3.1 语音闭环里没有伴侣扩展？
+
+CodeWhisper V2 刻意把**语音数据面**与**窗口控制面**彻底解耦：
+
+- **数据面（图 3.1）**：语音采集、STT/TTS、双轨摘要与多轮工具循环全程走 `Claude Code <-> codewhisper-mcp <-> Voice Hub <-> Azure Speech / 本地音频引擎`，不经过 VS Code 扩展进程，避免编辑器插件宿主抖动影响音频实时性。
+- **控制面（伴侣扩展 `jianqiaojia.codewhisper-voice`）**：扩展本质上是**遥控器 + 焦点传感器**，只向全局 Voice Hub 发送轻量控制信号，并在后台轮询 `GET /status` 刷新按钮与状态栏展示：
+  1. **拨通道开关（`POST /control/vscode-focus`）**：监听切 Tab、切窗口、Claude 是否被同组代码文件遮挡，通知 Hub 决定当前麦克风归属以及何时触发 180s 统一暂停/续播。
+  2. **一键启动（`POST /control/start-voice`，图 2）**：按 `Alt+Q` 或点 `🎙` 时触发 Hub 通过命名管道原地注入 `/voice`。
+  3. **手动打断 / 暂停（`POST /control/interrupt` / `/control/mute`，图 3.2）**：播报中按 `Alt+Q` 立即停播直切 `LISTENING`；收音/思考中按 `Alt+Q` 暂停或恢复。
+  4. **热切音色（`POST /control/voice`）**：通过仅活跃态可见的状态栏 QuickPick 切换预设声音。
+
+### 6.2 为什么拆成「每 Tab 独立 stdio MCP Bridge + 全局单实例 Voice Hub」，不合并成一个 HTTP MCP 服务？
+
+先明确进程拓扑：**Voice Hub ≠ MCP Server，两者是 1 对多关系**。
+- **`codewhisper-mcp`（每 Tab 1 个）**：极薄的 stdio 传话筒，只转发当前 Tab 的工具调用，本身不碰麦克风，也不感知其他 Tab。
+- **Voice Hub（全局唯一 1 个，`127.0.0.1:8765`）**：真正的总控交换机，全局独占麦克风、扬声器、Azure Speech 连接，以及跨 Tab 的焦点仲裁与状态机。
+
+MCP 协议本身支持 Streamable HTTP / SSE，技术上完全可以把 MCP 直接挂到 Hub 的 HTTP 端口里合并为单进程；**我们刻意不合并，不是受限于 MCP 协议，而是合并会直接丧失 Claude Code 多 Tab 场景下 4 个关键能力**：
+
+| 维度 | 当前方案：`stdio Bridge`（每 Tab 1 个）+ `Voice Hub`（全局 1 个） | 合并方案：Hub 直接暴露 HTTP `/mcp`（单进程） |
+| --- | --- | --- |
+| **1. `Alt+Q` 原地直启 `/voice` 与多 Tab 隔离** | **核心刚需**：只有作为 Claude Code 的 stdio 子进程，`codewhisper-mcp` 才能继承当前 Tab 专属的 `CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN`、`CLAUDE_CODE_SESSION_ID` 与工作区 `cwd`（见 `src/codewhisper/mcp_bridge/server.py`），上报 Hub 内存后才能用命名管道原地注入 `/voice` 并隔离同目录多 Tab。 | HTTP 请求不会携带命名管道凭据、工作区 `cwd` 或 `claude_session_id`；`Alt+Q` 将退化为剪贴板粘贴或重复新建 Tab，多 Tab 精准路由失效。 |
+| **2. Tab 身份绑定与自动清理** | 每个 Bridge 天然绑定唯一 PID 与 Tab 生命周期；关掉 Tab 时子进程自动退出并注销，Hub 立即回收会话。 | 共享 HTTP 端难以区分请求属于哪个 VS Code 窗口/目录/Tab，也无法在 Tab 关闭时即时清理。 |
+| **3. 零运维按需自启** | 任意 Claude Tab 启动时由 Bridge 自动拉起 Hub，并通过 Windows 命名互斥锁（`Local\CodeWhisperVoiceHubLaunchMutex`）保证全局只启 1 个实例，无需配置开机自启后台服务。 | 必须额外维护开机常驻守护进程；若 Hub 未提前启动，所有 Claude Tab 连接 MCP 时都会直接报错。 |
+| **4. Hub 重启不断 MCP** | 改配置或重启 Hub 时，各 Tab 的 Bridge 进程仍在运行并自动重新注册（`ensure_registered`），无需重启正在对话的 Claude Tab。 | 重启 Hub 等于打断全部已打开 Tab 的 MCP 会话，需要逐个重连。 |
+
+**取舍结论**：拆成两层的代价仅是每个 Tab 多 1 个轻量 stdio 子进程与约 1~2ms 的本地回环转发（相对数百毫秒的 TTS/STT 可忽略），以及新开 Tab 时子进程的冷启动耗时（当前已通过将 `codewhisper` 置于 `mcpServers` 第一位 + 15s 轮询兜底缓解，后续如需进一步提速，直接精简 `codewhisper-mcp` 入口的 Python 导入即可，无需牺牲 stdio 上下文能力）。
+
