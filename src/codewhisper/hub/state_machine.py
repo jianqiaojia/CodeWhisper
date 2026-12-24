@@ -79,6 +79,213 @@ _WIN_CLAUDE_PIPE_RE = re.compile(r"^\\\\\.\\pipe\\(?:LOCAL\\)?cc-msg-[0-9a-f]{32
 _POSIX_CLAUDE_SOCK_RE = re.compile(r"^/[^\x00\r\n]*/cc-msg-[0-9a-f]{32}(?:\.sock)?$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
+CLAUDE_DEFAULT_BLANK_TAB_LABELS = frozenset({"claude code", "claude"})
+_CLAUDE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_CLAUDE_PROJECT_SLUG_RE = re.compile(r"[^a-zA-Z0-9]")
+_CLAUDE_SIDECAR_MAX_BYTES = 64 * 1024
+_CLAUDE_JSONL_TAIL_BYTES = 256 * 1024
+_CLAUDE_JSONL_EXPANDED_TAIL_BYTES = 4 * 1024 * 1024
+_CLAUDE_META_RESOLVE_TIMEOUT_SEC = 1.5
+
+
+def _is_safe_path_under(path: Path, root: Path) -> bool:
+    """Reject symlinks and verify `path` resolves inside `root`."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved_root = root.resolve()
+        resolved_path = path.resolve()
+        return resolved_path.is_relative_to(resolved_root)
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_claude_project_dir(cwd: str, projects_root: Path) -> Path | None:
+    """Resolve `~/.claude/projects/<slug>` for `cwd`, with case-insensitive fallback on Windows."""
+    cleaned = (cwd or "").strip()
+    if not cleaned:
+        return None
+    try:
+        if not projects_root.is_dir():
+            return None
+    except OSError:
+        return None
+
+    trimmed = cleaned.rstrip("/\\")
+    if not trimmed:
+        trimmed = cleaned
+    slug = _CLAUDE_PROJECT_SLUG_RE.sub("-", trimmed)
+    if not slug:
+        return None
+
+    direct = projects_root / slug
+    try:
+        if direct.is_dir() and _is_safe_path_under(direct, projects_root):
+            return direct
+    except OSError:
+        pass
+
+    # Fallback: normalize path separators / drive-root variant / case-insensitive match
+    candidates = {slug.lower()}
+    untrimmed_slug = _CLAUDE_PROJECT_SLUG_RE.sub("-", cleaned).lower()
+    if untrimmed_slug:
+        candidates.add(untrimmed_slug)
+    try:
+        norm = os.path.normpath(cleaned).rstrip("/\\")
+        if norm:
+            candidates.add(_CLAUDE_PROJECT_SLUG_RE.sub("-", norm).lower())
+    except OSError:
+        pass
+
+    try:
+        for entry in projects_root.iterdir():
+            if (
+                entry.name.lower() in candidates
+                and entry.is_dir()
+                and _is_safe_path_under(entry, projects_root)
+            ):
+                return entry
+    except OSError:
+        pass
+    return None
+
+
+def _scan_jsonl_titles(jsonl_path: Path, file_size: int, max_tail_bytes: int) -> tuple[str, bool]:
+    """Scan up to `max_tail_bytes` from the end of `jsonl_path` for custom-title / ai-title."""
+    resolved_title = ""
+    has_user_title = False
+    with open(jsonl_path, "rb") as fh:
+        if file_size > max_tail_bytes:
+            fh.seek(file_size - max_tail_bytes)
+            # Drop potentially truncated leading partial line
+            fh.readline()
+        chunk = fh.read().decode("utf-8", errors="replace")
+    for line in chunk.splitlines():
+        if '"custom-title"' not in line and '"ai-title"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rec_type = rec.get("type")
+        if rec_type == "custom-title":
+            val = rec.get("customTitle")
+            if isinstance(val, str) and val.strip():
+                resolved_title = val.strip()
+                has_user_title = True
+        elif rec_type == "ai-title" and not has_user_title:
+            val = rec.get("aiTitle")
+            if isinstance(val, str) and val.strip():
+                resolved_title = val.strip()
+    return (resolved_title, has_user_title)
+
+
+def resolve_claude_session_meta(
+    cwd: str,
+    claude_session_id: str | None,
+    *,
+    claude_projects_dir: Path | None = None,
+) -> tuple[str, bool]:
+    """Resolve `(title, has_transcript)` for a Claude Code session from local `~/.claude/projects`.
+
+    Resolution precedence mirrors Claude Code's own VS Code tab title logic:
+      1. `<proj_dir>/<sid>/custom-title.json` -> `customTitle` (highest priority, bounded <= 64 KiB).
+      2. `<proj_dir>/<sid>.jsonl` -> latest `custom-title` record (takes precedence over `ai-title`),
+         otherwise latest `ai-title` record. Scans the last 256 KiB first, expanding up to 4 MiB if a
+         large burst of tool output pushed the title out of the 256 KiB tail.
+      3. Brand-new blank tabs have neither a title nor a non-empty transcript (`("", False)`).
+
+    Rejects symlinks / path traversal and never raises on filesystem or JSON parsing errors.
+    """
+    if not claude_session_id or not isinstance(claude_session_id, str):
+        return ("", False)
+    sid = claude_session_id.strip()
+    if not _CLAUDE_SESSION_ID_RE.fullmatch(sid):
+        return ("", False)
+
+    projects_root = claude_projects_dir if claude_projects_dir is not None else (Path.home() / ".claude" / "projects")
+    proj_dir = _resolve_claude_project_dir(cwd, projects_root)
+    if proj_dir is None:
+        return ("", False)
+
+    custom_title = ""
+    sid_dir = proj_dir / sid
+    sidecar = sid_dir / "custom-title.json"
+    try:
+        if (
+            _is_safe_path_under(sid_dir, projects_root)
+            and _is_safe_path_under(sidecar, projects_root)
+            and sidecar.is_file()
+            and sidecar.stat().st_size <= _CLAUDE_SIDECAR_MAX_BYTES
+        ):
+            raw = sidecar.read_text(encoding="utf-8", errors="replace")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                val = parsed.get("customTitle")
+                if isinstance(val, str) and val.strip():
+                    custom_title = val.strip()
+    except (OSError, ValueError, TypeError):
+        pass
+
+    jsonl_path = proj_dir / f"{sid}.jsonl"
+    has_transcript = False
+    file_size = 0
+    try:
+        if _is_safe_path_under(jsonl_path, projects_root) and jsonl_path.is_file():
+            file_size = jsonl_path.stat().st_size
+            has_transcript = file_size > 0
+    except OSError:
+        has_transcript = False
+
+    if custom_title:
+        return (custom_title, has_transcript)
+
+    if not has_transcript:
+        return ("", False)
+
+    resolved_title = ""
+    try:
+        resolved_title, has_user_title = _scan_jsonl_titles(
+            jsonl_path,
+            file_size,
+            _CLAUDE_JSONL_TAIL_BYTES,
+        )
+        # If a >256 KiB burst of tool output pushed the title record past the fast tail window
+        # (or we only saw an ai-title and want to catch an earlier custom-title up to 4 MiB), expand once.
+        if (not resolved_title or not has_user_title) and file_size > _CLAUDE_JSONL_TAIL_BYTES:
+            expanded_title, expanded_user = _scan_jsonl_titles(
+                jsonl_path,
+                file_size,
+                _CLAUDE_JSONL_EXPANDED_TAIL_BYTES,
+            )
+            if expanded_title and (expanded_user or not resolved_title):
+                resolved_title = expanded_title
+    except OSError:
+        pass
+
+    return (resolved_title, has_transcript)
+
+
+def _titles_match_vscode_tab(session_title: str, vscode_tab_label: str) -> bool:
+    """Compare a Claude session title against a VS Code tab label, supporting VS Code ellipsis truncation."""
+    norm_sess = re.sub(r"\s+", " ", (session_title or "").strip()).lower()
+    norm_tab = re.sub(r"\s+", " ", (vscode_tab_label or "").strip()).lower()
+    if not norm_sess or not norm_tab:
+        return False
+    if norm_sess == norm_tab:
+        return True
+
+    # VS Code's Claude Code extension truncates tab labels >25 chars to 24 chars + "…" (`GBe(title)`).
+    if norm_tab.endswith("\u2026"):
+        prefix = norm_tab[:-1].rstrip()
+    elif norm_tab.endswith("..."):
+        prefix = norm_tab[:-3].rstrip()
+    else:
+        return False
+    return len(prefix) >= 6 and norm_sess.startswith(prefix)
+
 
 def _is_valid_claude_messaging_socket(pipe_path: str | None) -> bool:
     """Strictly validate Claude Code messaging socket path to prevent arbitrary file writes."""
@@ -220,6 +427,7 @@ class _SessionRuntime:
     last_spoken_turn_ts: float = 0.0
     notified_waiting: bool = False
     tab_index: int = 1
+    registered_ts: float = field(default_factory=time.time)
     # Stored strictly in memory; NEVER placed on SessionInfo or returned in /status.
     messaging_socket: str | None = None
     messaging_token: str | None = None
@@ -276,10 +484,12 @@ class VoiceHubEngine:
         port: int | None = None,
         on_state_change: Callable[[], None] | None = None,
         config_path: Path | None = None,
+        claude_projects_dir: Path | None = None,
     ) -> None:
         self.config = config
         self.port = port if port is not None else config.hub.port
         self._config_path = config_path
+        self._claude_projects_dir = claude_projects_dir
         self._azure_provider: SpeechProvider = azure_provider or AzureSpeechProvider(config.azure)
         self._fallback_provider: SpeechProvider = fallback_provider or LocalFallbackProvider()
         self._audio: Any = audio_manager or AudioDeviceManager()
@@ -575,7 +785,7 @@ class VoiceHubEngine:
             compliance_reason=decision.reason,
             last_seen_ts=now,
         )
-        rt = _SessionRuntime(tab_index=next_idx)
+        rt = _SessionRuntime(tab_index=next_idx, registered_ts=now)
         self._update_runtime_messaging(rt, req.messaging_socket, req.messaging_token)
         self.sessions[req.session_id] = info
         self._runtimes[req.session_id] = rt
@@ -1652,15 +1862,98 @@ class VoiceHubEngine:
         else:
             eligible_sessions = matching_all
 
-        # If a specific tab_label matches an already active SPEAKING/LISTENING session, return already_active.
-        if tab_lower:
-            tab_active = [
-                s
+        # When tab_label is specified, resolve local Claude session metadata (title + transcript)
+        # for eligible candidates so we never misroute `/voice` across tabs in the same workspace.
+        is_blank_tab = tab_lower in CLAUDE_DEFAULT_BLANK_TAB_LABELS
+        session_meta: dict[str, tuple[str, bool]] = {}
+        if tab_lower and eligible_sessions:
+            meta_targets = [
+                (s.session_id, s.cwd, s.claude_session_id)
                 for s in eligible_sessions
-                if s.tab_label.strip().lower() == tab_lower
-                and s.enrolled_voice
-                and s.state in (SessionState.SPEAKING, SessionState.LISTENING)
+                if s.claude_session_id
             ]
+            if meta_targets:
+                claude_projects_dir = self._claude_projects_dir
+
+                def _resolve_batch(
+                    targets: list[tuple[str, str, str | None]],
+                ) -> dict[str, tuple[str, bool]]:
+                    return {
+                        sid: resolve_claude_session_meta(
+                            cwd,
+                            csid,
+                            claude_projects_dir=claude_projects_dir,
+                        )
+                        for sid, cwd, csid in targets
+                    }
+
+                try:
+                    session_meta = await asyncio.wait_for(
+                        asyncio.to_thread(_resolve_batch, meta_targets),
+                        timeout=_CLAUDE_META_RESOLVE_TIMEOUT_SEC,
+                    )
+                except (asyncio.TimeoutError, Exception) as exc:
+                    logger.warning("Claude session title metadata resolution failed/timed out: %s", exc)
+                    session_meta = {}
+
+            # Re-validate live membership and tab_label after awaiting thread I/O so sessions ended
+            # or rebound concurrently cannot leak into `tab_active` or `pipe_candidates`.
+            eligible_sessions = [
+                self.sessions[s.session_id]
+                for s in eligible_sessions
+                if s.session_id in self.sessions
+                and self.sessions[s.session_id].tab_label.strip().lower() in ("", tab_lower)
+            ]
+
+        def _has_conflicting_title(sess: SessionInfo) -> bool:
+            if not tab_lower:
+                return False
+            resolved_title, has_transcript = session_meta.get(sess.session_id, ("", False))
+            if resolved_title:
+                if is_blank_tab:
+                    return True
+                return not _titles_match_vscode_tab(resolved_title, tab_label)
+            # For a NAMED tab (Case A), a session that has a real `claude_session_id` but NO
+            # transcript and NO title yet is a brand-new blank tab — never hijack it for a named tab!
+            if not is_blank_tab and sess.claude_session_id and not has_transcript:
+                return True
+            return False
+
+        def _has_matching_title(sess: SessionInfo) -> bool:
+            if not tab_lower or is_blank_tab:
+                return False
+            resolved_title, _ = session_meta.get(sess.session_id, ("", False))
+            return bool(resolved_title) and _titles_match_vscode_tab(resolved_title, tab_label)
+
+        if tab_lower:
+            eligible_sessions = [
+                s for s in eligible_sessions if not _has_conflicting_title(s)
+            ]
+
+        # If a specific tab_label matches an already active SPEAKING/LISTENING session, return already_active.
+        # For generic blank labels ("Claude Code"), only treat as already_active if there is NO newer
+        # unenrolled brand-new blank standby tab waiting to be started!
+        if tab_lower:
+            has_fresh_blank_standby = is_blank_tab and any(
+                not s.enrolled_voice
+                and not session_meta.get(s.session_id, ("", False))[1]
+                and (self._runtimes.get(s.session_id) is not None and self._runtimes[s.session_id].can_start_voice)
+                for s in eligible_sessions
+            )
+            tab_active = (
+                []
+                if has_fresh_blank_standby
+                else [
+                    s
+                    for s in eligible_sessions
+                    if (
+                        s.tab_label.strip().lower() == tab_lower
+                        or _has_matching_title(s)
+                    )
+                    and s.enrolled_voice
+                    and s.state in (SessionState.SPEAKING, SessionState.LISTENING)
+                ]
+            )
             if tab_active:
                 chosen_active = max(tab_active, key=lambda s: (s.last_seen_ts, s.last_converse_ts))
                 return {
@@ -1698,40 +1991,105 @@ class VoiceHubEngine:
                 "reason": "no_standby_session_with_pipe",
             }
 
+        def _reg_ts(s: SessionInfo) -> float:
+            rt_s = self._runtimes.get(s.session_id)
+            return rt_s.registered_ts if rt_s is not None else 0.0
+
         def _recency_key(s: SessionInfo) -> tuple[float, float]:
             return (s.last_seen_ts, s.last_converse_ts)
 
-        # Priority 1: exact case-insensitive tab_label match inside eligible sessions
         ordered: list[SessionInfo] = []
         seen_ids: set[str] = set()
 
-        if tab_lower:
+        if tab_lower and is_blank_tab:
+            # Case B — User is on a brand-new blank tab ("Claude Code" / "Claude").
+            # Already-titled older tabs were excluded above.
+            # Prioritize brand-new blank sessions (IDLE, no transcript, unenrolled standby, newest registered_ts)
+            # ABOVE any previously used untitled session whose generic tab_label happens to be "Claude Code".
+            for s in sorted(
+                pipe_candidates,
+                key=lambda x: (
+                    x.state == SessionState.IDLE,
+                    not session_meta.get(x.session_id, ("", False))[1],
+                    not x.enrolled_voice,
+                    _reg_ts(x),
+                    x.tab_label.strip().lower() == tab_lower,
+                    x.last_seen_ts,
+                ),
+                reverse=True,
+            ):
+                ordered.append(s)
+                seen_ids.add(s.session_id)
+        elif tab_lower:
+            # Case A — User is on a named / titled tab.
+            # Conflicting known-title sessions and brand-new blank tabs were excluded above.
+            # Priority 1: Explicit tab_label match.
             tab_matched = [
                 s for s in pipe_candidates if s.tab_label.strip().lower() == tab_lower
             ]
             for s in sorted(
                 tab_matched,
-                key=lambda x: (x.state == SessionState.IDLE, _recency_key(x)),
+                key=lambda x: (
+                    x.state == SessionState.IDLE,
+                    _has_matching_title(x),
+                    not x.enrolled_voice,
+                    _reg_ts(x),
+                    x.last_seen_ts,
+                ),
+                reverse=True,
+            ):
+                ordered.append(s)
+                seen_ids.add(s.session_id)
+                seen_ids.add(s.session_id)
+
+            # Priority 2: Exact or ellipsis-truncated Claude metadata title match.
+            title_matched = [
+                s
+                for s in pipe_candidates
+                if s.session_id not in seen_ids and _has_matching_title(s)
+            ]
+            for s in sorted(
+                title_matched,
+                key=lambda x: (
+                    x.state == SessionState.IDLE,
+                    not x.enrolled_voice,
+                    _reg_ts(x),
+                    x.last_seen_ts,
+                ),
                 reverse=True,
             ):
                 ordered.append(s)
                 seen_ids.add(s.session_id)
 
-        # Priority 2: IDLE sessions in the matching workspace (most recent first)
-        idle_rest = [
-            s
-            for s in pipe_candidates
-            if s.session_id not in seen_ids and s.state == SessionState.IDLE
-        ]
-        for s in sorted(idle_rest, key=_recency_key, reverse=True):
-            ordered.append(s)
-            seen_ids.add(s.session_id)
+            # Priority 3: Remaining unbound candidates with no conflicting resolved_title.
+            rest = [s for s in pipe_candidates if s.session_id not in seen_ids]
+            for s in sorted(
+                rest,
+                key=lambda x: (
+                    x.state == SessionState.IDLE,
+                    not x.enrolled_voice,
+                    _reg_ts(x),
+                    x.last_seen_ts,
+                ),
+                reverse=True,
+            ):
+                ordered.append(s)
+                seen_ids.add(s.session_id)
+        else:
+            # Case C — Empty tab_label (sidebar-only or legacy callers): preserve workspace-scoped ordering.
+            idle_rest = [
+                s
+                for s in pipe_candidates
+                if s.session_id not in seen_ids and s.state == SessionState.IDLE
+            ]
+            for s in sorted(idle_rest, key=_recency_key, reverse=True):
+                ordered.append(s)
+                seen_ids.add(s.session_id)
 
-        # Priority 3: Remaining non-IDLE eligible sessions (most recent first)
-        non_idle_rest = [s for s in pipe_candidates if s.session_id not in seen_ids]
-        for s in sorted(non_idle_rest, key=_recency_key, reverse=True):
-            ordered.append(s)
-            seen_ids.add(s.session_id)
+            non_idle_rest = [s for s in pipe_candidates if s.session_id not in seen_ids]
+            for s in sorted(non_idle_rest, key=_recency_key, reverse=True):
+                ordered.append(s)
+                seen_ids.add(s.session_id)
 
         # If every eligible candidate is already SPEAKING/LISTENING (no IDLE session),
         # treat the top candidate as already active instead of injecting a duplicate /voice prompt.
@@ -1813,7 +2171,7 @@ class VoiceHubEngine:
                 self._rebalance_workspace_labels(candidate.workspace_name)
             self.active_session_id = candidate.session_id
 
-            if tab_label:
+            if tab_label and not _has_conflicting_title(candidate):
                 ws_enrolled = [
                     s
                     for s in self.sessions.values()

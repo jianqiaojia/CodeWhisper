@@ -3004,4 +3004,626 @@ async def test_set_or_cycle_voice_presets_custom_voice_validation_and_safe_persi
     await engine_no_disk.shutdown()
 
 
+def _write_claude_sidecar_title(proj_dir: Any, sid: str, custom_title: str) -> None:
+    import json
+    from pathlib import Path
+
+    sidecar_dir = Path(proj_dir) / sid
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    (sidecar_dir / "custom-title.json").write_text(
+        json.dumps({"customTitle": custom_title}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _write_claude_jsonl(proj_dir: Any, sid: str, records: list[dict[str, Any]]) -> None:
+    import json
+    from pathlib import Path
+
+    p = Path(proj_dir) / f"{sid}.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(r, ensure_ascii=False) for r in records]
+    p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_start_voice_blank_claude_code_tab_never_hijacks_existing_titled_tabs(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repro of live multi-tab bug: pressing Alt+Q on a blank 'Claude Code' tab must never hijack titled tabs."""
+    from pathlib import Path
+
+    claude_projects = Path(tmp_path) / "claude_projects"
+    # Use lowercase drive-like slug to also verify Windows case-insensitive slug matching
+    proj_dir = claude_projects / "q--F"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    # 4 pre-existing conversation tabs in workspace q:\F
+    sid_voice = "ff86b853-13c6-4a0a-b243-a267ad1d1829"
+    sid_eeg = "89f86854-f42f-44dc-a61c-fab049d42f48"
+    sid_model = "59b4483c-92e1-4422-8310-96b826c710a6"
+    sid_opt = "c0ac0878-22cb-477e-88ad-562e93794d8b"
+    sid_blank = "11111111-2222-3333-4444-555555555555"
+
+    _write_claude_sidecar_title(proj_dir, sid_voice, "claude-voice")
+    _write_claude_jsonl(
+        proj_dir,
+        sid_voice,
+        [{"type": "ai-title", "aiTitle": "claude-voice 与 Claude Code 语音对话"}],
+    )
+    _write_claude_sidecar_title(proj_dir, sid_eeg, "Cartan-RAM-SPD EEG")
+    _write_claude_jsonl(
+        proj_dir,
+        sid_model,
+        [{"type": "ai-title", "aiTitle": "低档模型与科研skill"}],
+    )
+    _write_claude_jsonl(
+        proj_dir,
+        sid_opt,
+        [{"type": "ai-title", "aiTitle": "科研skill自我优化"}],
+    )
+
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+        claude_projects_dir=claude_projects,
+    )
+
+    existing_tabs = [
+        ("sess-voice", sid_voice, r"\\.\pipe\LOCAL\cc-msg-11111111111111111111111111111111", "tok-1", 100.0),
+        ("sess-eeg", sid_eeg, r"\\.\pipe\LOCAL\cc-msg-22222222222222222222222222222222", "tok-2", 110.0),
+        ("sess-model", sid_model, r"\\.\pipe\LOCAL\cc-msg-33333333333333333333333333333333", "tok-3", 120.0),
+        ("sess-opt", sid_opt, r"\\.\pipe\LOCAL\cc-msg-44444444444444444444444444444444", "tok-4", 999.0),
+    ]
+    for sess_id, claude_sid, pipe, tok, seen_ts in existing_tabs:
+        info = engine.register_session(
+            RegisterSessionRequest(
+                session_id=sess_id,
+                cwd=r"Q:\F",
+                claude_session_id=claude_sid,
+                enrolled_voice=False,
+                messaging_socket=pipe,
+                messaging_token=tok,
+            )
+        )
+        info.last_seen_ts = seen_ts
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    # 1. Before brand-new blank tab's MCP registers: MUST return no_standby_session_with_pipe
+    # so the VS Code extension runs its wait_pipe loop instead of hijacking sess-opt!
+    res_before = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            workspace_name="F",
+            tab_label="Claude Code",
+            prompt="/voice",
+        )
+    )
+    assert res_before == {
+        "started": False,
+        "method": "none",
+        "reason": "no_standby_session_with_pipe",
+    }
+    assert injected == []
+    for sess_id, _, _, _, _ in existing_tabs:
+        assert engine.sessions[sess_id].enrolled_voice is False
+        assert engine.sessions[sess_id].tab_label == ""
+
+    # 2. After brand-new blank tab's MCP registers (no transcript, no title): injects strictly into new tab!
+    pipe_blank = r"\\.\pipe\LOCAL\cc-msg-55555555555555555555555555555555"
+    blank_info = engine.register_session(
+        RegisterSessionRequest(
+            session_id="sess-blank",
+            cwd=r"Q:\F",
+            claude_session_id=sid_blank,
+            enrolled_voice=False,
+            messaging_socket=pipe_blank,
+            messaging_token="tok-blank",
+        )
+    )
+    # Even if sess-opt still has a newer heartbeat last_seen_ts, only sess-blank is eligible!
+    blank_info.last_seen_ts = 50.0
+
+    res_after = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            workspace_name="F",
+            tab_label="Claude Code",
+            prompt="/voice",
+        )
+    )
+    assert res_after["started"] is True
+    assert res_after["method"] == "messaging_pipe"
+    assert res_after["session_id"] == "sess-blank"
+    assert injected == [(pipe_blank, "tok-blank", "/voice")]
+    assert engine.sessions["sess-blank"].tab_label == "Claude Code"
+    assert engine.sessions["sess-opt"].enrolled_voice is False
+    assert engine.sessions["sess-opt"].tab_label == ""
+
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_voice_routes_by_custom_title_ai_title_and_ellipsis_truncation(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Named tabs route strictly to their matching Claude title (sidecar, JSONL custom-title override, and 24-char ellipsis)."""
+    from pathlib import Path
+
+    claude_projects = Path(tmp_path) / "claude_projects"
+    proj_dir = claude_projects / "q--F"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    sid_sidecar = "aaaa1111-1111-1111-1111-111111111111"
+    sid_jsonl_custom = "bbbb2222-2222-2222-2222-222222222222"
+    sid_long_ai = "cccc3333-3333-3333-3333-333333333333"
+
+    # 1. Sidecar custom-title.json takes precedence over JSONL ai-title
+    _write_claude_sidecar_title(proj_dir, sid_sidecar, "My Sidecar Tab")
+    _write_claude_jsonl(
+        proj_dir,
+        sid_sidecar,
+        [{"type": "ai-title", "aiTitle": "Old AI Title"}],
+    )
+
+    # 2. JSONL custom-title takes precedence over subsequent ai-title (Claude Code hasUserTitle rule),
+    # while a later custom-title updates it.
+    _write_claude_jsonl(
+        proj_dir,
+        sid_jsonl_custom,
+        [
+            {"type": "ai-title", "aiTitle": "Initial AI"},
+            {"type": "custom-title", "customTitle": "First User Rename"},
+            {"type": "ai-title", "aiTitle": "Later AI Must Not Override"},
+            {"type": "custom-title", "customTitle": "Final User Rename"},
+            {"type": "ai-title", "aiTitle": "Another AI Must Not Override"},
+        ],
+    )
+
+    # 3. Long AI title >25 chars truncated by VS Code `GBe(title)` to 24 chars + "…"
+    full_long_title = "Architecture review for multi-tab voice routing"
+    truncated_vscode_tab = full_long_title[:24] + "\u2026"
+    _write_claude_jsonl(
+        proj_dir,
+        sid_long_ai,
+        [{"type": "ai-title", "aiTitle": full_long_title}],
+    )
+
+    # Direct unit verification of resolver precedence and truncation matching
+    assert sm_mod.resolve_claude_session_meta(r"Q:\F", sid_sidecar, claude_projects_dir=claude_projects) == (
+        "My Sidecar Tab",
+        True,
+    )
+    assert sm_mod.resolve_claude_session_meta(r"Q:\F", sid_jsonl_custom, claude_projects_dir=claude_projects) == (
+        "Final User Rename",
+        True,
+    )
+    assert sm_mod.resolve_claude_session_meta(r"Q:\F", sid_long_ai, claude_projects_dir=claude_projects) == (
+        full_long_title,
+        True,
+    )
+    assert sm_mod._titles_match_vscode_tab(full_long_title, truncated_vscode_tab) is True
+    assert sm_mod._titles_match_vscode_tab(full_long_title, "Architecture review for...") is True
+    assert sm_mod._titles_match_vscode_tab("My Sidecar Tab", "Final User Rename") is False
+
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+        claude_projects_dir=claude_projects,
+    )
+
+    pipes = {
+        "s-sidecar": (sid_sidecar, r"\\.\pipe\LOCAL\cc-msg-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "tok-a", 10.0),
+        "s-custom": (sid_jsonl_custom, r"\\.\pipe\LOCAL\cc-msg-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "tok-b", 500.0),
+        "s-long": (sid_long_ai, r"\\.\pipe\LOCAL\cc-msg-cccccccccccccccccccccccccccccccc", "tok-c", 20.0),
+    }
+    for sess_id, (csid, pipe, tok, ts) in pipes.items():
+        info = engine.register_session(
+            RegisterSessionRequest(
+                session_id=sess_id,
+                cwd=r"Q:\F",
+                claude_session_id=csid,
+                enrolled_voice=False,
+                messaging_socket=pipe,
+                messaging_token=tok,
+            )
+        )
+        info.last_seen_ts = ts
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    # Pressing Alt+Q on a named tab whose MCP isn't registered yet must NOT hijack any of the 3 titled tabs!
+    res_unregistered = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            tab_label="Some Brand New Named Tab",
+        )
+    )
+    assert res_unregistered == {
+        "started": False,
+        "method": "none",
+        "reason": "no_standby_session_with_pipe",
+    }
+    assert injected == []
+
+    # Pressing Alt+Q on the truncated long AI-titled tab routes ONLY to s-long (even though s-custom has newest ts!)
+    res_long = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            tab_label=truncated_vscode_tab,
+        )
+    )
+    assert res_long["started"] is True
+    assert res_long["session_id"] == "s-long"
+    assert injected[-1] == (pipes["s-long"][1], "tok-c", "/voice")
+
+    # Pressing Alt+Q on the sidecar-titled tab routes ONLY to s-sidecar
+    res_sidecar = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            tab_label="My Sidecar Tab",
+        )
+    )
+    assert res_sidecar["started"] is True
+    assert res_sidecar["session_id"] == "s-sidecar"
+    assert injected[-1] == (pipes["s-sidecar"][1], "tok-a", "/voice")
+
+    # Pressing Alt+Q on the JSONL custom-titled tab routes ONLY to s-custom
+    res_custom = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            tab_label="Final User Rename",
+        )
+    )
+    assert res_custom["started"] is True
+    assert res_custom["session_id"] == "s-custom"
+    assert injected[-1] == (pipes["s-custom"][1], "tok-b", "/voice")
+
+    await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_start_voice_multiple_blank_tabs_prefers_no_transcript_and_newest_registration(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Among multiple untitled tabs, prefer brand-new (no transcript) and newer registered_ts over older heartbeat last_seen_ts."""
+    from pathlib import Path
+
+    claude_projects = Path(tmp_path) / "claude_projects"
+    proj_dir = claude_projects / "q--F"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    sid_old_untitled = "dddd1111-1111-1111-1111-111111111111"
+    sid_new_blank = "eeee2222-2222-2222-2222-222222222222"
+    sid_newest_blank = "ffff3333-3333-3333-3333-333333333333"
+
+    # Old untitled tab already has a non-empty transcript (e.g. first message sent before AI title finished)
+    _write_claude_jsonl(
+        proj_dir,
+        sid_old_untitled,
+        [{"type": "user", "message": {"role": "user", "content": "hello"}}],
+    )
+
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+        claude_projects_dir=claude_projects,
+    )
+
+    pipe_old = r"\\.\pipe\LOCAL\cc-msg-11111111111111111111111111111111"
+    pipe_new = r"\\.\pipe\LOCAL\cc-msg-22222222222222222222222222222222"
+    pipe_newest = r"\\.\pipe\LOCAL\cc-msg-33333333333333333333333333333333"
+
+    s_old = engine.register_session(
+        RegisterSessionRequest(
+            session_id="old-untitled",
+            cwd=r"Q:\F",
+            claude_session_id=sid_old_untitled,
+            enrolled_voice=False,
+            messaging_socket=pipe_old,
+            messaging_token="tok-old",
+        )
+    )
+    engine._runtimes["old-untitled"].registered_ts = 1000.0
+    # Heartbeat bumped last_seen_ts much higher than newer tabs
+    s_old.last_seen_ts = 9999.0
+
+    s_new = engine.register_session(
+        RegisterSessionRequest(
+            session_id="new-blank-1",
+            cwd=r"Q:\F",
+            claude_session_id=sid_new_blank,
+            enrolled_voice=False,
+            messaging_socket=pipe_new,
+            messaging_token="tok-new",
+        )
+    )
+    engine._runtimes["new-blank-1"].registered_ts = 2000.0
+    s_new.last_seen_ts = 8888.0
+
+    s_newest = engine.register_session(
+        RegisterSessionRequest(
+            session_id="new-blank-2",
+            cwd=r"Q:\F",
+            claude_session_id=sid_newest_blank,
+            enrolled_voice=False,
+            messaging_socket=pipe_newest,
+            messaging_token="tok-newest",
+        )
+    )
+    engine._runtimes["new-blank-2"].registered_ts = 3000.0
+    s_newest.last_seen_ts = 3000.0
+
+    # Re-registering old-untitled (heartbeat) must NEVER overwrite its original registered_ts!
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="old-untitled",
+            cwd=r"Q:\F",
+            claude_session_id=sid_old_untitled,
+            enrolled_voice=False,
+            messaging_socket=pipe_old,
+            messaging_token="tok-old",
+        )
+    )
+    assert engine._runtimes["old-untitled"].registered_ts == 1000.0
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    res = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            tab_label="Claude Code",
+        )
+    )
+    assert res["started"] is True
+    assert res["session_id"] == "new-blank-2"
+    assert injected == [(pipe_newest, "tok-newest", "/voice")]
+
+    # Next blank start (while new-blank-2 already owns "Claude Code" or after rename):
+    # verify registered_ts tie-breaker also beats heartbeat when comparing old-untitled vs new-blank-1
+    s_newest.tab_label = "Renamed After Turn 1"
+    res2 = await engine.start_voice_in_session(
+        StartVoiceRequest(
+            workspace_path=r"Q:\F",
+            tab_label="Claude Code",
+        )
+    )
+    assert res2["started"] is True
+    assert res2["session_id"] == "new-blank-1"
+    assert injected[-1] == (pipe_new, "tok-new", "/voice")
+
+    await engine.shutdown()
+
+
+def test_resolve_claude_session_meta_blocks_path_traversal_and_handles_large_jsonl(
+    tmp_path: Any,
+) -> None:
+    """Malicious session IDs must return ('', False), and >256KiB transcripts still parse tail titles."""
+    from pathlib import Path
+
+    claude_projects = Path(tmp_path) / "claude_projects"
+    proj_dir = claude_projects / "q--F"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    # Plant a decoy secret file outside the project dir to confirm traversal cannot read it
+    decoy_dir = claude_projects / "evil"
+    decoy_dir.mkdir(parents=True, exist_ok=True)
+    (decoy_dir / "custom-title.json").write_text('{"customTitle":"LEAKED"}', encoding="utf-8")
+
+    for bad_sid in [
+        "../../etc/passwd",
+        "../evil",
+        "a/b/c/d/e/f",
+        "short",
+        "",
+        None,
+        "bad session id with spaces",
+        "..\\evil",
+    ]:
+        assert sm_mod.resolve_claude_session_meta(
+            r"Q:\F",
+            bad_sid,
+            claude_projects_dir=claude_projects,
+        ) == ("", False)
+
+    # Large JSONL (>300 KiB) with title near the tail parses accurately without reading the full file
+    sid_large = "99999999-8888-7777-6666-555555555555"
+    large_path = proj_dir / f"{sid_large}.jsonl"
+    padding_line = '{"type":"progress","payload":"' + ("x" * 2048) + '"}\n'
+    with open(large_path, "w", encoding="utf-8") as fh:
+        for _ in range(180):  # ~370 KiB
+            fh.write(padding_line)
+        fh.write('{"type":"ai-title","aiTitle":"Tail Title After 370KiB"}\n')
+
+    assert sm_mod.resolve_claude_session_meta(
+        r"Q:\F",
+        sid_large,
+        claude_projects_dir=claude_projects,
+    ) == ("Tail Title After 370KiB", True)
+
+    # Large JSONL where title was written BEFORE a >300 KiB burst of tool output still resolves via expanded scan
+    sid_pushed = "88888888-7777-6666-5555-444444444444"
+    pushed_path = proj_dir / f"{sid_pushed}.jsonl"
+    with open(pushed_path, "w", encoding="utf-8") as fh:
+        fh.write('{"type":"custom-title","customTitle":"Early Custom Title"}\n')
+        for _ in range(180):  # >370 KiB after title
+            fh.write(padding_line)
+        fh.write('{"type":"ai-title","aiTitle":"Late AI Title Must Not Override"}\n')
+    assert sm_mod.resolve_claude_session_meta(
+        r"Q:\F",
+        sid_pushed,
+        claude_projects_dir=claude_projects,
+    ) == ("Early Custom Title", True)
+
+    # Oversized (>64 KiB) sidecar custom-title.json is ignored safely instead of unbounded read
+    sid_big_sidecar = "77777777-6666-5555-4444-333333333333"
+    big_sidecar_dir = proj_dir / sid_big_sidecar
+    big_sidecar_dir.mkdir(parents=True, exist_ok=True)
+    (big_sidecar_dir / "custom-title.json").write_text(
+        '{"customTitle":"' + ("A" * (70 * 1024)) + '"}',
+        encoding="utf-8",
+    )
+    assert sm_mod.resolve_claude_session_meta(
+        r"Q:\F",
+        sid_big_sidecar,
+        claude_projects_dir=claude_projects,
+    ) == ("", False)
+
+
+@pytest.mark.asyncio
+async def test_start_voice_second_blank_tab_and_named_tab_isolation_regressions(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify: (1) Blank Tab 2 beats an older enrolled untitled Blank Tab 1; (2) Named tab never hijacks a brand-new blank tab; (3) Blank Tab 1 later gaining an AI title is excluded from Blank Tab 2."""
+    from pathlib import Path
+
+    claude_projects = Path(tmp_path) / "claude_projects"
+    proj_dir = claude_projects / "q--F"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    sid_blank1 = "1111aaaa-1111-1111-1111-111111111111"
+    sid_blank2 = "2222bbbb-2222-2222-2222-222222222222"
+
+    cfg = _make_config()
+    engine = VoiceHubEngine(
+        cfg,
+        azure_provider=FakeSpeechProvider(),
+        fallback_provider=FakeSpeechProvider(name="local_fallback"),
+        audio_manager=FakeAudioManager(),
+        claude_projects_dir=claude_projects,
+    )
+
+    pipe_b1 = r"\\.\pipe\LOCAL\cc-msg-11111111111111111111111111111111"
+    pipe_b2 = r"\\.\pipe\LOCAL\cc-msg-22222222222222222222222222222222"
+
+    s1 = engine.register_session(
+        RegisterSessionRequest(
+            session_id="blank-1",
+            cwd=r"Q:\F",
+            claude_session_id=sid_blank1,
+            enrolled_voice=False,
+            messaging_socket=pipe_b1,
+            messaging_token="tok-b1",
+        )
+    )
+    engine._runtimes["blank-1"].registered_ts = 1000.0
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    # 1. Start voice on Blank Tab 1 -> succeeds, binds tab_label="Claude Code", starts writing transcript
+    r1 = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path=r"Q:\F", tab_label="Claude Code")
+    )
+    assert r1["started"] is True
+    assert r1["session_id"] == "blank-1"
+    _write_claude_jsonl(
+        proj_dir,
+        sid_blank1,
+        [{"type": "user", "message": {"role": "user", "content": "/voice"}}],
+    )
+    s1.state = SessionState.LISTENING
+
+    # 2. User opens Blank Tab 2 (brand-new, no transcript yet, unenrolled standby) and presses Alt+Q
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="blank-2",
+            cwd=r"Q:\F",
+            claude_session_id=sid_blank2,
+            enrolled_voice=False,
+            messaging_socket=pipe_b2,
+            messaging_token="tok-b2",
+        )
+    )
+    engine._runtimes["blank-2"].registered_ts = 2000.0
+
+    # Even while Blank Tab 1 is LISTENING with tab_label="Claude Code", Blank Tab 2 gets injected!
+    r2 = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path=r"Q:\F", tab_label="Claude Code")
+    )
+    assert r2["started"] is True
+    assert r2["method"] == "messaging_pipe"
+    assert r2["session_id"] == "blank-2"
+    assert injected[-1] == (pipe_b2, "tok-b2", "/voice")
+
+    # 3. Pressing Alt+Q on an unregistered NAMED tab must NOT hijack an unrelated brand-new blank tab!
+    sid_blank3 = "3333cccc-3333-3333-3333-333333333333"
+    engine.register_session(
+        RegisterSessionRequest(
+            session_id="blank-3",
+            cwd=r"Q:\F",
+            claude_session_id=sid_blank3,
+            enrolled_voice=False,
+            messaging_socket=r"\\.\pipe\LOCAL\cc-msg-33333333333333333333333333333333",
+            messaging_token="tok-b3",
+        )
+    )
+    r_named = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path=r"Q:\F", tab_label="Unregistered Named Research Tab")
+    )
+    assert r_named == {
+        "started": False,
+        "method": "none",
+        "reason": "no_standby_session_with_pipe",
+    }
+    assert engine.sessions["blank-3"].enrolled_voice is False
+
+    # 4. Once blank-1 later gets an AI title in its JSONL, pressing Alt+Q on a new blank tab
+    # excludes blank-1 completely even if blank-1 still holds stale tab_label="Claude Code"
+    _write_claude_jsonl(
+        proj_dir,
+        sid_blank1,
+        [
+            {"type": "user", "message": {"role": "user", "content": "/voice"}},
+            {"type": "ai-title", "aiTitle": "科研skill自我优化"},
+        ],
+    )
+    engine.end_session("blank-2")
+    engine.end_session("blank-3")
+    r_excluded = await engine.start_voice_in_session(
+        StartVoiceRequest(workspace_path=r"Q:\F", tab_label="Claude Code")
+    )
+    assert r_excluded == {
+        "started": False,
+        "method": "none",
+        "reason": "no_standby_session_with_pipe",
+    }
+
+    await engine.shutdown()
+
+
+
 

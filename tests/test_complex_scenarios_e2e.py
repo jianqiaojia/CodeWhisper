@@ -273,6 +273,7 @@ class _HubHarness:
         session_id: str,
         cwd: str,
         enrolled_voice: bool = True,
+        claude_session_id: str | None = None,
         label_hint: str | None = None,
         messaging_socket: str | None = None,
         messaging_token: str | None = None,
@@ -282,6 +283,8 @@ class _HubHarness:
             "cwd": cwd,
             "enrolled_voice": enrolled_voice,
         }
+        if claude_session_id is not None:
+            payload["claude_session_id"] = claude_session_id
         if label_hint is not None:
             payload["label_hint"] = label_hint
         if messaging_socket is not None:
@@ -353,6 +356,7 @@ async def _open_hub(
     stop_dedup_window_sec: float = 15.0,
     blur_debounce_sec: float = 0.06,
     barge_in_enabled: bool = False,
+    claude_projects_dir: Path | None = None,
 ) -> AsyncIterator[_HubHarness]:
     loop = asyncio.get_running_loop()
     data_dir = tmp_path / "codewhisper_data"
@@ -411,6 +415,7 @@ async def _open_hub(
         audio_manager=audio,
         port=_TEST_PORT,
         config_path=config_path,
+        claude_projects_dir=claude_projects_dir,
     )
     engine._blur_debounce_sec = blur_debounce_sec
 
@@ -1859,3 +1864,141 @@ async def test_multitab_voice_hotswitch_followed_by_new_tab_enrollment_and_stand
         # Newly registered Tab Delta also inherits Meera instead of reverting to voice_pool[0] (Ava)
         reg_delta = await hub.register(session_id="tab-delta", cwd=ws_path, enrolled_voice=True)
         assert reg_delta["voice_name"] == "en-IN-Meera:DragonHDV3Neural"
+
+
+@pytest.mark.asyncio
+async def test_multitab_http_start_voice_isolates_blank_and_named_tabs_by_claude_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full HTTP `/control/start-voice` E2E: blank 'Claude Code' waits for its own pipe and named tabs route accurately."""
+    import re
+    from codewhisper.hub import state_machine as sm_mod
+
+    ws_path = str(tmp_path / "MultiTabWorkspace")
+    ws_name = "MultiTabWorkspace"
+    claude_projects = tmp_path / "claude_projects"
+    slug = re.sub(r"[^a-zA-Z0-9]", "-", ws_path.rstrip("/\\"))
+    proj_dir = claude_projects / slug
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    sid_alpha = "1111aaaa-1111-1111-1111-111111111111"
+    sid_beta = "2222bbbb-2222-2222-2222-222222222222"
+    sid_blank = "3333cccc-3333-3333-3333-333333333333"
+
+    # Alpha has sidecar custom title; Beta has JSONL AI title
+    (proj_dir / sid_alpha).mkdir(parents=True, exist_ok=True)
+    (proj_dir / sid_alpha / "custom-title.json").write_text(
+        json.dumps({"customTitle": "claude-voice"}),
+        encoding="utf-8",
+    )
+    (proj_dir / f"{sid_beta}.jsonl").write_text(
+        json.dumps({"type": "ai-title", "aiTitle": "科研skill自我优化"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    pipe_alpha = r"\\.\pipe\LOCAL\cc-msg-11111111111111111111111111111111"
+    pipe_beta = r"\\.\pipe\LOCAL\cc-msg-22222222222222222222222222222222"
+    pipe_blank = r"\\.\pipe\LOCAL\cc-msg-33333333333333333333333333333333"
+
+    injected: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        sm_mod,
+        "_inject_claude_pipe_message",
+        lambda p, t, pr: injected.append((p, t, pr)),
+    )
+
+    async with _open_hub(tmp_path, claude_projects_dir=claude_projects) as hub:
+        await hub.register(
+            session_id="tab-alpha",
+            cwd=ws_path,
+            enrolled_voice=False,
+            claude_session_id=sid_alpha,
+            messaging_socket=pipe_alpha,
+            messaging_token="tok-alpha",
+        )
+        await hub.register(
+            session_id="tab-beta",
+            cwd=ws_path,
+            enrolled_voice=False,
+            claude_session_id=sid_beta,
+            messaging_socket=pipe_beta,
+            messaging_token="tok-beta",
+        )
+
+        # 1. User opens blank 'Claude Code' tab and presses Alt+Q before its MCP finishes booting:
+        # Hub MUST return no_standby_session_with_pipe (triggering extension wait_pipe) without hijacking Beta or Alpha.
+        r_wait = await hub.client.post(
+            "/control/start-voice",
+            headers=_AUTH_HEADERS,
+            json={
+                "workspace_path": ws_path,
+                "workspace_name": ws_name,
+                "tab_label": "Claude Code",
+                "prompt": "/voice",
+            },
+        )
+        assert r_wait.status_code == 200
+        assert r_wait.json() == {
+            "started": False,
+            "method": "none",
+            "reason": "no_standby_session_with_pipe",
+        }
+        assert injected == []
+
+        # 2. Blank tab's own MCP registers; next retry injects strictly into tab-blank.
+        await hub.register(
+            session_id="tab-blank",
+            cwd=ws_path,
+            enrolled_voice=False,
+            claude_session_id=sid_blank,
+            messaging_socket=pipe_blank,
+            messaging_token="tok-blank",
+        )
+        r_blank = await hub.client.post(
+            "/control/start-voice",
+            headers=_AUTH_HEADERS,
+            json={
+                "workspace_path": ws_path,
+                "workspace_name": ws_name,
+                "tab_label": "Claude Code",
+                "prompt": "/voice",
+            },
+        )
+        assert r_blank.status_code == 200
+        assert r_blank.json()["started"] is True
+        assert r_blank.json()["session_id"] == "tab-blank"
+        assert injected == [(pipe_blank, "tok-blank", "/voice")]
+
+        # 3. User switches to Alpha ('claude-voice') and presses Alt+Q -> injects strictly into tab-alpha.
+        r_alpha = await hub.client.post(
+            "/control/start-voice",
+            headers=_AUTH_HEADERS,
+            json={
+                "workspace_path": ws_path,
+                "workspace_name": ws_name,
+                "tab_label": "claude-voice",
+                "prompt": "/voice",
+            },
+        )
+        assert r_alpha.status_code == 200
+        assert r_alpha.json()["started"] is True
+        assert r_alpha.json()["session_id"] == "tab-alpha"
+        assert injected[-1] == (pipe_alpha, "tok-alpha", "/voice")
+
+        # 4. User switches to Beta ('科研skill自我优化') and presses Alt+Q -> injects strictly into tab-beta.
+        r_beta = await hub.client.post(
+            "/control/start-voice",
+            headers=_AUTH_HEADERS,
+            json={
+                "workspace_path": ws_path,
+                "workspace_name": ws_name,
+                "tab_label": "科研skill自我优化",
+                "prompt": "/voice",
+            },
+        )
+        assert r_beta.status_code == 200
+        assert r_beta.json()["started"] is True
+        assert r_beta.json()["session_id"] == "tab-beta"
+        assert injected[-1] == (pipe_beta, "tok-beta", "/voice")
+
