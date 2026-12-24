@@ -46,57 +46,121 @@ flowchart TB
 
 ---
 
-## 2. 一键 `🎙` / `Alt+Q` 启动与对话时序（End-to-End Sequence）
+## 2. 一键启动 + 多 Tab 路由时序（Startup & Multi-Tab Routing）
+
+这一步只解决一件事：**按 `Alt+Q` / 点 `🎙` 后，如何把 `/voice` 精准送进当前这个 Claude Tab（不新建重复 Tab、不串台到旧 Tab）**。
 
 ```mermaid
 sequenceDiagram
     actor User as 用户
-    participant EXT as VS Code 伴侣扩展
+    participant EXT as VS Code 伴侣扩展 (v0.2.5)
     participant HUB as Voice Hub (127.0.0.1:8765)
-    participant PIPE as Claude 命名管道 (cc-msg-*)
-    participant CLAUDE as Claude Code Tab + MCP Bridge
-    participant AZ as Azure AI Speech F0
+    participant PIPE as 当前 Tab 命名管道 (cc-msg-*)
+    participant CLAUDE as Claude Code Tab (claude.exe + MCP)
 
-    Note over CLAUDE,HUB: Tab 打开后，MCP Bridge 后台静默注册为 Standby (enrolled_voice=false)<br/>把命名管道地址与一次性 Token 仅存入 Hub 内存
+    Note over CLAUDE,HUB: Tab 启动后，codewhisper-mcp (位于 mcpServers 第一位) 后台静默注册 Standby (enrolled_voice=false)<br/>将命名管道地址、一次性 Token 与 claude_session_id 仅存入 Hub 内存
 
-    User->>EXT: 点右上角 🎙 或按 Alt+Q
-    EXT->>HUB: POST /control/start-voice (当前工作区 + tab_label)
+    User->>EXT: 在目标 Claude Tab 按 Alt+Q 或点 🎙
+    EXT->>HUB: POST /control/start-voice (workspace_path + active_claude_tab_label)
+    HUB->>HUB: 读取 ~/.claude/projects/slug 会话标题元数据<br/>- 空白 Tab ("Claude Code"): 排除所有已有标题的老对话 Tab<br/>- 具名 Tab: 精确匹配 custom-title / ai-title (含 25 字 "…" 截断)
 
-    alt 当前标签已有活跃 Standby 管道 (最常见)
+    alt 当前 Tab 的 Standby 管道已就绪
         HUB->>PIPE: WaitNamedPipeW + 写入 auth & user("/voice")
-        PIPE->>CLAUDE: 唤醒当前空闲 Tab，直接执行 /voice
+        PIPE->>CLAUDE: 原地唤醒当前 Tab，立即触发 /voice 技能
         HUB-->>EXT: {started: true, method: "messaging_pipe"}
-    else 全新空标签 / 无管道 / Hub 离线
-        HUB-->>EXT: {started: false}
-        EXT->>CLAUDE: 执行 claude-vscode.editor.open("/voice") 预填弹出
+    else 新开空白 Tab 仍在冷启动 (MCP 尚未连上)
+        HUB-->>EXT: {started: false, reason: "no_standby_session_with_pipe"}
+        loop 每 500ms 轮询 (最长 15s)，状态栏提示 Waiting...
+            EXT->>HUB: 重试 POST /control/start-voice
+            Note over CLAUDE,HUB: 3~8s 后 codewhisper-mcp 注册完毕 -> 下一轮命中管道原地启动
+        end
+        opt 15s 超时或 Hub 离线 (且窗口已有 Claude Tab)
+            EXT->>CLAUDE: 复制 /voice + 执行 claude-vscode.focus (绝不重复新建第二个 Tab)
+        end
+    else 窗口内尚无任何 Claude Tab
+        EXT->>CLAUDE: 执行 claude-vscode.editor.open("/voice") 预填打开新 Tab
     end
-
-    CLAUDE->>HUB: MCP 工具调用 voice_converse(say, expect_reply=True)
-    HUB->>AZ: REST Neural TTS (默认 en-US-Ava:DragonHDV3Neural, 支持状态栏 QuickPick / /control/voice 热切) 合成 24kHz PCM WAV
-    AZ-->>HUB: WAV 音频
-    HUB->>User: 30ms 分块播报 + 常驻热麦克风实时回声自适应检测 (auto)
-
-    alt 耳机/硬件降噪且用户中途开口打断
-        User->>HUB: 连续人声 >= 90ms (跳过 250ms 启动缓冲)
-        HUB->>HUB: <30ms 中止播报，保留 300ms pre-roll 续录完整语音
-    else 播报中按 Alt+Q / 点 🎙 手动打断 (外放尤佳)
-        User->>EXT: 播报中按 Alt+Q / 点 🎙
-        EXT->>HUB: POST /control/interrupt
-        HUB->>HUB: <30ms 切停播报 (不静音/不挂起)，直切 LISTENING 收音
-        User->>HUB: 说话 -> 停顿 0.85s 结束录音
-    else 播报自然结束 (或外放检测到回声自动防误打断)
-        HUB->>User: 复用常驻热麦克风静默进入 16kHz VAD 收音
-        User->>HUB: 说话 -> 停顿 0.85s 结束录音
-    end
-
-    HUB->>AZ: Fast Transcription REST STT 双语识别 (Coach 模式走 SDK 发音评测)
-    AZ-->>HUB: transcript (+ pronunciation scores)
-    HUB-->>CLAUDE: 返回识别文本 (文字/代码全显屏幕，下轮仅口播 2-4 句摘要)
 ```
 
 ---
 
-## 3. 多窗口与三场景统一暂停状态机（State Machine）
+## 3. 核心闭环：语音输入 -> Claude 执行 -> 屏幕全量输出 + 语音摘要播报（Voice I/O Loop）
+
+这一张图完整展示**“你说一句话，Claude 怎么听到、怎么干活、结果怎么既显示在屏幕上又总结读出来，以及如何连续多轮对话”**。核心技巧是：**一次 `voice_converse(...)` 工具调用 = 播报上一轮结果 + 听你下一句话**，全程在单次工具循环里无缝接力。
+
+```mermaid
+sequenceDiagram
+    actor User as 用户 (耳麦 / 扬声器)
+    participant AUDIO as Voice Hub 音频引擎<br/>(24kHz 播放 + 16kHz 热麦)
+    participant AZ as Azure AI Speech F0<br/>(REST TTS / Fast STT)
+    participant HUB as Voice Hub 状态机<br/>(127.0.0.1:8765)
+    participant MCP as codewhisper-mcp<br/>(stdio Bridge)
+    participant CLAUDE as VS Code Claude Code<br/>(LLM + 本地工具 + 聊天窗口)
+
+    rect rgb(35, 42, 60)
+        Note over User,CLAUDE: 【第 0 轮：/voice 启动后首次开麦，先听你说第 1 句话】
+        CLAUDE->>MCP: 调用 voice_converse(say="嗨，我在听，请说。", expect_reply=True)
+        MCP->>HUB: POST /converse (长连接等待，MCP_TOOL_TIMEOUT=300s)
+        HUB->>AZ: REST TTS 合成 24kHz PCM WAV (DragonHD V3)
+        AZ-->>HUB: WAV 音频
+        HUB->>AUDIO: 30ms 分块播报 "嗨，我在听，请说。"
+        AUDIO-->>User: 扬声器 / 耳机播放提示音
+        AUDIO->>AUDIO: 复用常驻热麦进入 16kHz VAD 录音 (状态: LISTENING)
+        User->>AUDIO: 说出需求 (如 "帮我查一下 server.py 的报错原因") -> 停顿 0.85s 自动收尾
+        AUDIO-->>HUB: 捕获的 16kHz WAV 音频
+        HUB->>AZ: Fast Transcription REST STT (中英双语; Coach 模式走 SDK 发音评测)
+        AZ-->>HUB: transcript="帮我查一下 server.py 的报错原因" (+ pronunciation)
+        HUB-->>MCP: 返回 JSON {status: "ok", transcript, detected_language, pronunciation}
+        MCP-->>CLAUDE: 作为 voice_converse 的 tool_result 返回给模型 (Hub 状态切为 BUSY)
+    end
+
+    rect rgb(34, 52, 48)
+        Note over User,CLAUDE: 【第 1 轮：Claude 干活 -> 同一条回复里完成「屏幕全量显示 + 口语摘要播报 + 继续听你下一句」】
+        CLAUDE->>CLAUDE: 正常思考 + 调用 Read / Grep / Edit / Bash 完成编码任务
+        CLAUDE->>User: ① 聊天窗口直接渲染完整可见回复:<br/>• "> 🎙 You: 帮我查一下 server.py 的报错原因"<br/>• 完整代码 / Diff / 表格 / 排查结论 (+ 可选 "> 💡 语法建议")
+        CLAUDE->>MCP: ② 同一条回复里立即调用 voice_converse(<br/>say="server.py 的问题查到了，是 288 行超时参数没传，我已经帮你修好并跑过单测。",<br/>grammar_tip="...", expect_reply=True)
+        Note over CLAUDE,HUB: 双轨分离原则：代码/路径/日志只上屏幕；say 仅保留 180 字以内自然口语摘要 (约 2~4 秒读完)
+        MCP->>HUB: POST /converse
+        HUB->>AZ: REST TTS 合成 24kHz PCM WAV (当前音色: Ava / 晓辰 / Meera)
+        AZ-->>HUB: 24kHz WAV
+        HUB->>AUDIO: 30ms 分块播报本轮摘要 (状态: SPEAKING)
+        AUDIO-->>User: 听到 Claude 口语总结 (屏幕同时可见完整代码与细节)
+
+        alt 播报途中你想打断直接说下一句
+            alt 耳机 / 硬件 AEC：直接开口 >= 90ms
+                User->>AUDIO: 开口说话
+                AUDIO->>AUDIO: <30ms 切停播报，保留 300ms pre-roll 直接续录
+            else 外放或任意设备：按 Alt+Q / 点 🎙
+                User->>HUB: POST /control/interrupt
+                HUB->>AUDIO: <30ms 切停播报 (不静音/不挂起)，直切 LISTENING
+                User->>AUDIO: 说话 -> 停顿 0.85s 结束录音
+            end
+        else 播报自然播完
+            AUDIO->>AUDIO: 静默转入 16kHz VAD 录音 (状态: LISTENING)
+            User->>AUDIO: 说出下一轮指令 (或说 "退出语音") -> 停顿 0.85s 结束
+        end
+
+        HUB->>AZ: Fast Transcription REST STT 识别下一轮语音
+        AZ-->>HUB: 下一轮 transcript
+        HUB-->>MCP: 返回 {status: "ok", transcript: "..."} (若为退出词则返回 status="exit")
+        MCP-->>CLAUDE: 进入下一轮 (直到 status="exit" 时调用一次 voice_end() 干净结束)
+    end
+
+    rect rgb(54, 42, 34)
+        Note over HUB,CLAUDE: 【兜底轨：如果 Claude 某轮忘了调 voice_converse 直接结束了文本回复】
+        CLAUDE-->>HUB: Stop Hook 触发 codewhisper-hook.exe stop (<10ms 非阻塞)
+        HUB->>HUB: 仅对已加入语音的会话生效 (15s 内刚播过则自动去重跳过)
+        HUB->>HUB: SpokenSummarizer 调本地 Agent Maestro 提取 2~4 句口语摘要
+        HUB->>AZ: REST TTS 合成摘要 WAV
+        AZ-->>HUB: WAV
+        HUB->>AUDIO: 后台队列播报 (不抢占其他已聚焦窗口的当前通话)
+        AUDIO-->>User: 依然能听到本轮结论的口语播报
+    end
+```
+
+---
+
+## 4. 多窗口与三场景统一暂停状态机（State Machine）
 
 ```mermaid
 stateDiagram-v2
@@ -125,7 +189,7 @@ stateDiagram-v2
 
 ---
 
-## 4. `barge_in_mode: "auto"` 耳机与外放自适应判别逻辑
+## 5. `barge_in_mode: "auto"` 耳机与外放自适应判别逻辑
 
 ```mermaid
 flowchart LR
