@@ -7,41 +7,42 @@
 ## 1. 整体组件拓扑（System Architecture）
 
 ```mermaid
-flowchart TB
-    subgraph VSC["VS Code (单个或多个窗口 / 多 Claude Tab)"]
-        EXT["VS Code 伴侣扩展<br/>jianqiaojia.codewhisper-voice (v0.2.5)<br/>- 右上角 1 个动态 🎙 按钮 + 唯一快捷键 Alt+Q<br/>- 活跃态右下角 Status Bar (语音状态 + QuickPick 音色选择器)<br/>- 监听 windowFocused / tabGroups 可见性"]
+flowchart LR
+    subgraph VSC["VS Code (单/多窗口 · 多 Claude Tab)"]
+        EXT["VS Code 伴侣扩展 v0.2.5<br/>1 个动态 🎙 + Alt+Q<br/>活跃态 Status Bar (状态 + QuickPick 换声)"]
         TAB1["Claude Code Tab A<br/>(claude.exe)"]
         TAB2["Claude Code Tab B<br/>(claude.exe)"]
-        MCP1["codewhisper-mcp.exe A<br/>(stdio MCP Bridge)<br/>启动即后台静默注册 Standby<br/>持有本地命名管道凭据"]
+        MCP1["codewhisper-mcp.exe A<br/>启动即注册 Standby + 命名管道凭据"]
         MCP2["codewhisper-mcp.exe B<br/>(stdio MCP Bridge)"]
-        HOOK["codewhisper-hook.exe<br/>(Stop / Notification Hook)<br/>正斜杠兼容 Git Bash, <10ms 非阻塞"]
+        HOOK["codewhisper-hook.exe<br/>Stop / Notify Hook (<10ms)"]
 
-        TAB1 <-->|MCP stdio JSON-RPC| MCP1
-        TAB2 <-->|MCP stdio JSON-RPC| MCP2
-        TAB1 -.->|Stop / Notify Hook| HOOK
+        TAB1 <-->|stdio JSON-RPC| MCP1
+        TAB2 <-->|stdio JSON-RPC| MCP2
+        TAB1 -.->|Stop / Notify| HOOK
     end
 
     subgraph HUB["CodeWhisper Voice Hub (本机单实例 127.0.0.1:8765)"]
-        AUTH["安全中间件<br/>- 仅监听 127.0.0.1, 无 CORS<br/>- 校验 Host + 拒绝 Origin<br/>- 每用户 32B Bearer Token"]
-        SM["多窗口状态机 & 焦点仲裁器<br/>- Follow-Focus (伴侣上报 + Win32 兜底)<br/>- 180s 统一暂停挂起 / 自动续播<br/>- 多 Tab 精确绑定 (tab_label)<br/>- 命名管道直启 (/control/start-voice)<br/>- 播报中即时打断 (/control/interrupt -> LISTENING)<br/>- 音色预设热切换 (/control/voice)"]
-        SUM["口语摘要器 (SpokenSummarizer)<br/>- 调本地 Agent Maestro 快速模型<br/>- 过滤代码/路径/Markdown 仅读 2-4 句"]
-        AUDIO["PCM 自控音频引擎 (24kHz TTS / 16kHz VAD)<br/>- 30ms 分块播放 (<50ms 瞬时中断)<br/>- 常驻热回调麦克风 (persistent_mic, 45s 空闲自动释放)<br/>- auto 实时回声自适应 (耳机/外放免切配置)<br/>- RDP Remote Audio 断线自动重建 PortAudio"]
+        AUTH["安全中间件<br/>127.0.0.1 · 无 CORS · 拒 Origin<br/>32B Per-User Bearer Token"]
+        SM["多窗口状态机 & 焦点仲裁<br/>Follow-Focus · 180s 统一暂停/续播<br/>多 Tab 元数据隔离 · 命名管道直启<br/>即时打断 · 音色热切换"]
+        SUM["口语摘要器 (SpokenSummarizer)<br/>本地 Agent Maestro 提取 2~4 句"]
+        AUDIO["PCM 自控音频引擎<br/>24kHz 30ms 分块播报 (<50ms 停)<br/>16kHz 常驻热麦 · auto 回声自适应"]
+
+        AUTH --> SM
+        SM --> SUM
+        SM --> AUDIO
     end
 
     subgraph SPEECH["语音引擎层"]
-        AZ["Azure AI Speech F0 (零费用层)<br/>- 持久 Keep-Alive 24kHz REST TTS (DragonHD V3: Ava / 晓辰 / Meera, 状态栏 QuickPick 热切换)<br/>- Fast Transcription REST STT 中英自动识别 (SDK 自动兜底)<br/>- Coach 模式英语发音评测 (SDK Pronunciation Assessment)<br/>- STS 10分钟令牌内存缓存 + 单并发信号量"]
-        FB["LocalFallbackProvider<br/>- Windows SAPI5 / pyttsx3 本地播报<br/>- 仅在 Azure 不可用或异常时自动降级"]
+        AZ["Azure AI Speech F0 (零费用层)<br/>Keep-Alive 24kHz REST TTS (DragonHD V3)<br/>Fast REST STT 中英识别 · Coach 发音评测<br/>STS 10min 缓存 + 单并发信号量"]
+        FB["LocalFallbackProvider<br/>Windows SAPI5 本地播报<br/>仅 Azure 不可用时降级"]
     end
 
-    EXT -->|POST /control/vscode-focus<br/>POST /control/start-voice<br/>POST /control/interrupt<br/>POST /control/voice<br/>POST /control/mute / GET /status| AUTH
+    EXT -->|focus / start-voice / interrupt<br/>voice / mute / status| AUTH
     MCP1 & MCP2 -->|localhost HTTP + Bearer| AUTH
     HOOK -->|localhost HTTP + Bearer| AUTH
-    AUTH --> SM
-    SM -.->|Windows 命名管道直注 /voice<br/>\\\\.\\pipe\\LOCAL\\cc-msg-...| TAB1
-    SM --> SUM
-    SM --> AZ
-    SM -.->|运行时异常自动降级| FB
-    AZ & FB --> AUDIO
+    SM -.->|命名管道直注 /voice<br/>cc-msg-*| TAB1
+    SM <-->|TTS WAV / STT 文本| AZ
+    SM -.->|异常降级| FB
 ```
 
 ---
@@ -86,76 +87,69 @@ sequenceDiagram
 
 ## 3. 核心闭环：语音输入 -> Claude 执行 -> 屏幕全量输出 + 语音摘要播报（Voice I/O Loop）
 
-这一张图完整展示**“你说一句话，Claude 怎么听到、怎么干活、结果怎么既显示在屏幕上又总结读出来，以及如何连续多轮对话”**。核心技巧是：**一次 `voice_converse(...)` 工具调用 = 播报上一轮结果 + 听你下一句话**，全程在单次工具循环里无缝接力。
+这一节分两张图展示完整闭环：**一次 `voice_converse(...)` 工具调用 = 播报上一轮口语摘要 + 听你下一句话**，代码与细节全量留在聊天窗口，耳朵只听 2~4 秒口语总结。
+
+### 3.1 主闭环：你说 -> Claude 干活 -> 屏幕全量输出 + 语音摘要播报
 
 ```mermaid
 sequenceDiagram
-    actor User as 用户<br/>(耳麦 / 扬声器)
-    participant AUDIO as Hub 音频引擎<br/>(24kHz 播放 + 16kHz 热麦)
-    participant AZ as Azure Speech F0<br/>(REST TTS / Fast STT)
+    actor User as 用户
+    participant AUDIO as Hub 音频引擎<br/>(24kHz播 / 16kHz热麦)
     participant HUB as Voice Hub 状态机<br/>(127.0.0.1:8765)
-    participant MCP as codewhisper-mcp<br/>(stdio Bridge)
-    participant CLAUDE as VS Code Claude Code<br/>(LLM + 工具 + 聊天窗)
+    participant AZ as Azure Speech F0<br/>(REST TTS / STT)
+    participant CLAUDE as VS Code Claude Code<br/>(LLM + 聊天窗 + MCP)
 
-    rect rgba(88, 166, 255, 0.08)
-        Note over User,CLAUDE: 【第 0 轮：/voice 启动后首次开麦，先听你说第 1 句话】
-        CLAUDE->>MCP: voice_converse(<br/>say="嗨，我在听，请说。",<br/>expect_reply=True)
-        MCP->>HUB: POST /converse<br/>(长连接，超时 300s)
-        HUB->>AZ: REST TTS (DragonHD V3)
-        AZ-->>HUB: 24kHz PCM WAV
-        HUB->>AUDIO: 30ms 分块播报开场提示
-        AUDIO-->>User: 播放 "嗨，我在听，请说。"
-        AUDIO->>AUDIO: 复用热麦进 VAD<br/>(状态: LISTENING)
-        User->>AUDIO: 说出需求 -> 停顿 0.85s 自动收尾<br/>("帮我查一下 server.py 的报错原因")
-        AUDIO-->>HUB: 16kHz WAV 人声
-        HUB->>AZ: Fast REST STT<br/>(中英自动识别 / Coach 发音评测)
-        AZ-->>HUB: transcript (+ pronunciation)
-        HUB-->>MCP: JSON {status: "ok",<br/>transcript, language}
-        MCP-->>CLAUDE: 返回 tool_result<br/>(Hub 切为 BUSY)
+    Note over User,CLAUDE: 【第 0 轮：/voice 启动后首次开麦，先听你说第 1 句话】
+    CLAUDE->>HUB: 经 MCP 调 voice_converse(say="嗨，我在听，请说。", expect_reply=True)
+    HUB->>AZ: Keep-Alive REST TTS (DragonHD V3)
+    AZ-->>HUB: 24kHz PCM WAV
+    HUB->>AUDIO: 30ms 分块播报开场语 -> 复用热麦进 VAD (LISTENING)
+    User->>AUDIO: 说出需求 ("查下 server.py 报错")<br/>停顿 0.85s 自动收尾
+    AUDIO-->>HUB: 16kHz WAV 人声
+    HUB->>AZ: Fast REST STT<br/>(中英识别 / Coach 发音评测)
+    AZ-->>HUB: transcript (+ pronunciation)
+    HUB-->>CLAUDE: 经 MCP 返回 {status: "ok", transcript, language} (Hub 切 BUSY)
+
+    Note over User,CLAUDE: 【第 1 轮：Claude 干活 -> 同条回复「屏幕全量显示 + 语音摘要播报 + 听下一句」】
+    CLAUDE->>CLAUDE: 思考 + 调用 Read / Grep / Edit / Bash
+    CLAUDE->>User: ① 聊天窗口直接渲染完整回复 (🎙 回显转写 + 完整代码 / Diff / 表格 / 💡 语法建议)
+    CLAUDE->>HUB: ② 同条回复经 MCP 调 voice_converse(say="288行超时漏传，已修好并过单测", expect_reply=True)
+    Note over HUB,CLAUDE: 双轨分离：代码/日志只上屏幕，say 仅留 180 字内口语摘要 (2~4 秒读完)
+    HUB->>AZ: REST TTS 24kHz WAV<br/>(Ava / 晓辰 / Meera)
+    AZ-->>HUB: 24kHz PCM WAV
+    HUB->>AUDIO: 30ms 分块播报 (SPEAKING) -> 播完自动切 LISTENING 听下一轮
+    AUDIO-->>User: 听到 2~4 秒口语总结<br/>(屏幕同步看完整代码)
+```
+
+### 3.2 播报中打断（自动 / 手动）与 Stop Hook 兜底播报
+
+```mermaid
+sequenceDiagram
+    actor User as 用户
+    participant AUDIO as Hub 音频引擎<br/>(24kHz播 / 16kHz热麦)
+    participant HUB as Voice Hub 状态机<br/>(127.0.0.1:8765)
+    participant AZ as Azure Speech F0<br/>(REST TTS / STT)
+    participant CLAUDE as VS Code Claude Code<br/>(+ MCP / Stop Hook)
+
+    Note over User,CLAUDE: 【播报中随时打断 -> 30ms 内停播并直接收音下一句】
+    alt 播报中直接开口打断 (耳机 / 硬件 AEC，开口 ≥ 90ms)
+        User->>AUDIO: 直接开口说下一句
+        AUDIO-->>HUB: 30ms 内停播，保留 300ms pre-roll 续录 -> 16kHz WAV
+    else 播报中手动打断 (外放或任意设备：按 Alt+Q / 点 🎙)
+        User->>HUB: 伴侣扩展 POST /control/interrupt
+        HUB->>AUDIO: 30ms 内停播并直切 LISTENING (不挂起)
+        User->>AUDIO: 说出新指令 (停顿 0.85s 收尾) -> 回传 16kHz WAV
     end
-
-    rect rgba(63, 185, 80, 0.08)
-        Note over User,CLAUDE: 【第 1 轮：Claude 干活 -> 同条回复「屏幕全量显示 + 语音摘要播报 + 听下一句」】
-        CLAUDE->>CLAUDE: 思考 + 调 Read/Grep/Edit/Bash
-        CLAUDE->>User: ① 聊天窗口直接渲染完整回复:<br/>• 顶部回显你的语音转写 (🎙 You: ...)<br/>• 完整代码 / Diff / 表格 / 结论 (+ 可选 💡 语法建议)
-        CLAUDE->>MCP: ② 同条回复立即调用 voice_converse(<br/>say="288行超时参数漏传，已修好并过单测",<br/>grammar_tip="...", expect_reply=True)
-        Note over CLAUDE,HUB: 双轨分离：代码/路径/日志只上屏幕，say 仅留 180 字内口语摘要 (2~4 秒读完)
-        MCP->>HUB: POST /converse
-        HUB->>AZ: REST TTS 24kHz WAV<br/>(Ava / 晓辰 / Meera)
-        AZ-->>HUB: 24kHz PCM WAV
-        HUB->>AUDIO: 30ms 分块播报<br/>(状态: SPEAKING)
-        AUDIO-->>User: 听到口语总结<br/>(屏幕同步看完整代码)
-
-        alt 播报中直接开口打断 (耳机 / 硬件 AEC，开口 ≥ 90ms)
-            User->>AUDIO: 直接开口说下一句
-            AUDIO->>AUDIO: 30ms 内切停播报<br/>保留 300ms pre-roll 续录
-            AUDIO-->>HUB: 16kHz WAV 人声
-        else 播报中手动打断 (外放或任意设备：按 Alt+Q / 点 🎙)
-            User->>HUB: 伴侣扩展 POST /control/interrupt
-            HUB->>AUDIO: 30ms 内切停播报<br/>直切 LISTENING (不挂起)
-            User->>AUDIO: 说话 -> 停顿 0.85s 收尾
-            AUDIO-->>HUB: 16kHz WAV 人声
-        else 播报自然播完
-            AUDIO->>AUDIO: 静默转入 VAD 录音<br/>(状态: LISTENING)
-            User->>AUDIO: 说下一轮指令 (或 "退出语音")<br/>停顿 0.85s 收尾
-            AUDIO-->>HUB: 16kHz WAV 人声
-        end
-
-        HUB->>AZ: Fast REST STT 识别下一轮
-        AZ-->>HUB: 下一轮 transcript
-        HUB-->>MCP: {status: "ok" | "exit",<br/>transcript}
-        MCP-->>CLAUDE: 进入下一轮<br/>(exit 时调 voice_end 结束)
-    end
+    HUB->>AZ: Fast REST STT 识别打断后的新指令
+    AZ-->>HUB: transcript
+    HUB-->>CLAUDE: 经 MCP 返回 {status: "ok" | "exit", transcript} (exit 时调 voice_end)
 
     rect rgba(210, 153, 34, 0.08)
         Note over HUB,CLAUDE: 【兜底轨：若 Claude 某轮忘了调 voice_converse 直接结束文本回复】
-        CLAUDE-->>HUB: Stop Hook 触发<br/>codewhisper-hook.exe stop (10ms 内)
-        HUB->>HUB: 仅已加入语音会话生效<br/>(15s 内刚播过自动去重)
-        HUB->>HUB: SpokenSummarizer 调 Agent Maestro<br/>提取 2~4 句口语摘要
-        HUB->>AZ: REST TTS 合成摘要
-        AZ-->>HUB: 24kHz PCM WAV
-        HUB->>AUDIO: 后台队列播报<br/>(不抢占其他聚焦窗口)
-        AUDIO-->>User: 依然听到本轮结论的口语播报
+        CLAUDE-->>HUB: Stop Hook 触发 codewhisper-hook.exe stop (10ms 内非阻塞)
+        HUB->>HUB: 仅已加入语音会话生效 (15s 内去重) -> Agent Maestro 提取 2~4 句摘要
+        HUB->>AZ: REST TTS 合成摘要 -> 返回 24kHz PCM WAV
+        HUB->>AUDIO: 后台队列播报 (不抢占其他聚焦窗口) -> 用户依然听到结论
     end
 ```
 
